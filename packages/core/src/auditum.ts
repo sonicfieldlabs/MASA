@@ -3,6 +3,7 @@ import type {
   Aperture,
   Claim,
   Context,
+  Encounter,
   ListeningPass,
   Mapping,
   MatterRecord,
@@ -26,6 +27,8 @@ import { isJsonObject, readString } from "./traversal.js";
 
 export const AUDITUM_LAYER_SCHEMA = "auditum.layer/1" as const;
 export const AUDITUM_COLLECTION_SCHEMA = "auditum.collection/1" as const;
+export const AUDITUM_DISCLOSURE_SCHEMA = "auditum.disclosure/1" as const;
+export const AUDITUM_GOVERNANCE_PROFILE_ID = "auditum.governance/1" as const;
 export const MASA_AUDITUM_PROFILE_ID = "org.sonicfieldlabs.masa/1" as const;
 
 export type AuditumSha256Ref = `sha256:${string}`;
@@ -71,6 +74,13 @@ export type AuditumCollectionKind =
   | "constellation"
   | "session_weave"
   | "listening_score";
+export type AuditumDisclosureCategory =
+  | "location"
+  | "identity"
+  | "private_note"
+  | "policy_prose"
+  | "ungranted_summary"
+  | "other";
 
 export interface AuditumActor {
   type: AuditumActorType;
@@ -96,6 +106,36 @@ export interface AuditumMediaBinding {
   sha256: string;
   byte_length: number;
   mime_type: string;
+}
+
+export interface AuditumMediaEntry {
+  id: string;
+  status: "absent" | "withheld";
+  absence_kind: AuditumAbsenceKind;
+  attributed_to: string;
+}
+
+export interface AuditumRedactionHint {
+  absence_kind: AuditumAbsenceKind;
+  subject: string;
+  attributed_to: string;
+}
+
+export interface AuditumDisclosure {
+  schema: typeof AUDITUM_DISCLOSURE_SCHEMA;
+  audience: string;
+  category: AuditumDisclosureCategory;
+  payload: Record<string, JsonValue>;
+  created_at?: string;
+  retention_note?: string;
+  redaction_hint?: AuditumRedactionHint;
+  ext?: Record<string, Record<string, JsonValue>>;
+}
+
+export interface AuditumDisclosureEntry {
+  readonly id: AuditumSha256Ref;
+  readonly disclosure: AuditumDisclosure;
+  readonly canonicalJson: string;
 }
 
 export interface AuditumClaimPermissions {
@@ -317,6 +357,8 @@ export interface AuditumCollection {
 export interface MasaAuditumConversionOptions {
   /** Override UTC RFC 3339 timestamp when an entity lacks one. */
   readonly createdAt?: string;
+  /** Audience scope assigned to Merkle-isolated disclosures. Defaults to "masa_private". */
+  readonly disclosureAudience?: string;
   /** Emit derivation layers for completed/partial processing, transformation, and generation receipts. Defaults to true. */
   readonly includeDerivations?: boolean;
   /** Emit annotation layers for relations, mappings, contexts, and non-performed receipts. Defaults to true. */
@@ -327,6 +369,7 @@ export interface MasaAuditumConversionOptions {
 
 export interface MasaAuditumRecordExport {
   readonly profile: typeof MASA_AUDITUM_PROFILE_ID;
+  readonly profiles: readonly string[];
   readonly recordId: string;
   readonly masaVersion: string;
   readonly supersedes?: string;
@@ -337,6 +380,8 @@ export interface MasaAuditumRecordExport {
   readonly derivations: readonly AuditumLayerEntry<AuditumDerivationLayer>[];
   readonly annotations: readonly AuditumLayerEntry<AuditumAnnotationLayer>[];
   readonly layers: readonly AuditumLayerEntry[];
+  readonly disclosures: readonly AuditumDisclosureEntry[];
+  readonly media: readonly AuditumMediaEntry[];
   readonly mediaRefMap: Readonly<Record<string, string>>;
   readonly logicalIds: readonly string[];
   readonly redactedLocators: number;
@@ -366,10 +411,37 @@ const RFC3339_UTC_PATTERN =
   /^(?!0000)[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?Z$/u;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
 const SHA256_REF_PATTERN = /^sha256:[0-9a-f]{64}$/u;
+const AUDIENCE_PATTERN = /^(?!\*$)\S(?:[\s\S]*\S)?$/u;
+const SAFE_HTTPS_RESOLVER_PATTERN =
+  /^https:\/\/(\[[a-fA-F0-9:.]+\]|[a-zA-Z0-9.-]+)(?::([0-9]+))?(?:[/?](?:[a-zA-Z0-9._~:/?@!$&'()*+,;=-]|%[a-fA-F0-9]{2})*)?$/u;
+const INLINE_URI_PATTERN =
+  /(?<![a-z0-9_])(?:[a-z][a-z0-9+.-]*:\/\/[^\s"'<>()[\]{}]+|file:[^\s"'<>()[\]{}]+)/giu;
 const INLINE_PATH_PATTERN =
-  /(?:file:\/\/[^\s"'`]+|(?:^|[\s("'`])(?:\/(?:Users|home|var|tmp|etc|private|Volumes|opt|srv)\/[^\s"'`]+|[A-Za-z]:\\[^\s"'`]+|~\/[^\s"'`]+))/u;
+  /(?:file:\/\/[^\s"'`]+|(?:^|[\s("'`])(?:\/(?:Users|home|var|tmp|etc|private|Volumes|opt|srv)\/[^\s"'`]+|[A-Za-z]:\\[^\s"'`]+|~\/[^\s"'`]+|\.\.?\/[^\s"'`]+))/gu;
+const INLINE_CREDENTIAL_PATTERN =
+  /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|passphrase|private[_-]?key|secret|session[_-]?token|token|authorization)\s*[=:]\s*[^\s;,&"'`]+/giu;
+const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/giu;
+const KNOWN_SECRET_PREFIX_PATTERN =
+  /\b(?:AKIA[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,})\b/gu;
+const COORDINATE_KEY_PATTERN =
+  /^(?:lat|latitude|lng|lon|long|longitude|coords?|coordinates|gps|geolocation|geojson|geopoint)$/iu;
+const DECIMAL_COORDINATE_PAIR_PATTERN =
+  /(?:^|[\s(,;:=])[-+]?(?:[1-8]?\d(?:\.\d{2,})|90(?:\.0{2,}))\s*(?:°\s*[NS])?\s*[,;/\s]\s*[-+]?(?:1[0-7]\d(?:\.\d{2,})|[1-9]?\d(?:\.\d{2,})|180(?:\.0{2,}))(?:\s*°\s*[EW])?(?=$|[\s),;.])/iu;
+const NAMED_COORDINATE_PATTERN =
+  /\b(?:lat(?:itude)?|lon(?:g(?:itude)?)?|lng)\s*[=:]\s*[-+]?\d{1,3}(?:\.\d+)?/iu;
+const EXTRA_CREDENTIAL_PARAM_PATTERN =
+  /^(?:auth|bearer|jwt|passwd|session|sessionid)$/u;
+
 const MAX_JCS_DEPTH = 128;
 
+function isSensitiveParamKey(key: string): boolean {
+  const normalized = key.normalize("NFKC").replace(/[^A-Za-z0-9]/gu, "").toLowerCase();
+  return (
+    isCredentialParameterKey(key) ||
+    isSecretConfigurationKey(key) ||
+    EXTRA_CREDENTIAL_PARAM_PATTERN.test(normalized)
+  );
+}
 const DERIVATION_EFFECT_CLASSES = new Set([
   "derive",
   "transform",
@@ -390,7 +462,8 @@ const SHA256_K = new Uint32Array([
 
 /**
  * Serialize a JSON value according to RFC 8785 (JCS) with UTF-16 code-unit key
- * ordering, finite IEEE-754 numbers, and lone-surrogate rejection.
+ * ordering, finite IEEE-754 numbers, sparse-array null normalization, and
+ * lone-surrogate rejection.
  */
 export function canonicalizeAuditumJson(value: unknown): string {
   return serializeJcs(value, new Set<object>(), 0);
@@ -406,11 +479,22 @@ export function computeAuditumLayerId(layer: AuditumLayer): AuditumSha256Ref {
 }
 
 /**
+ * Compute the content-addressed Auditum Record disclosure identifier (`sha256:<hex>`)
+ * from the UTF-8 bytes of its RFC 8785 JCS representation.
+ */
+export function computeAuditumDisclosureId(disclosure: AuditumDisclosure): AuditumSha256Ref {
+  const canonical = canonicalizeAuditumJson(disclosure);
+  return `sha256:${sha256HexUtf8(canonical)}`;
+}
+
+/**
  * Convert a MASA 0.2.0 MatterRecord into a content-addressed DAG of schema-valid
- * `auditum.layer/1` nodes carrying the `org.sonicfieldlabs.masa/1` profile.
+ * `auditum.layer/1` nodes carrying the `org.sonicfieldlabs.masa/1` profile,
+ * enforcing MASA disclosure boundaries by isolating private/restricted payloads
+ * into Merkle-isolated `auditum.disclosure/1` blobs.
  *
- * Portable by construction: unsafe filesystem locators, secret configuration
- * keys, and private credential URLs are excluded from exported layers.
+ * Portable by construction: unsafe filesystem locators, credential-bearing URLs,
+ * secret configuration keys, and private coordinates never enter public layers.
  */
 export function masaRecordToAuditum(
   record: MatterRecord,
@@ -420,6 +504,8 @@ export function masaRecordToAuditum(
   const sanitizer = new SanitizationTracker();
   const includeDerivations = options.includeDerivations ?? true;
   const includeAnnotations = options.includeAnnotations ?? true;
+  const disclosureAudience = resolveDisclosureAudience(options.disclosureAudience);
+  const recordIsPublic = record.disclosure === "public";
 
   const fallbackCreatedAt = normalizeUtcTimestamp(
     options.createdAt ?? record.createdAt,
@@ -441,12 +527,20 @@ export function masaRecordToAuditum(
     mediaRefMap[mediaRef] = representation.id;
   });
 
-  // 1. Encounter (genesis) layer
-  const encounterLayer = buildEncounterLayer(
+  const disclosureCollector = new DisclosureCollector(
+    disclosureAudience,
+    clampText(record.createdBy || MASA_AUDITUM_PROFILE_ID, 512),
+    fallbackCreatedAt,
+  );
+
+  // 1. Encounter (genesis) layer + clean manifest media descriptors
+  const { layer: encounterLayer, media } = buildEncounterLayer(
     record,
     representations,
     mediaRefByRepId,
     fallbackCreatedAt,
+    recordIsPublic,
+    disclosureCollector,
     sanitizer,
   );
   const encounterEntry = createLayerEntry(encounterLayer);
@@ -456,7 +550,6 @@ export function masaRecordToAuditum(
   const derivations: AuditumLayerEntry<AuditumDerivationLayer>[] = [];
   const annotations: AuditumLayerEntry<AuditumAnnotationLayer>[] = [];
 
-  // Track which layer IDs represent specific MASA entities for causal chaining.
   const layerIdByEntityId = new Map<string, AuditumSha256Ref>();
   layerIdByEntityId.set(record.id, genesisId);
   for (const rep of representations) {
@@ -498,6 +591,8 @@ export function masaRecordToAuditum(
       mediaRefByRepId,
       genesisId,
       fallbackCreatedAt,
+      recordIsPublic,
+      disclosureCollector,
       sanitizer,
     );
     const entry = createLayerEntry(passLayer);
@@ -525,6 +620,8 @@ export function masaRecordToAuditum(
       mediaRefByRepId,
       genesisId,
       fallbackCreatedAt,
+      recordIsPublic,
+      disclosureCollector,
       sanitizer,
     );
     for (const { layer, entityIds } of analyticalLayers) {
@@ -544,6 +641,8 @@ export function masaRecordToAuditum(
       actorsById,
       genesisId,
       fallbackCreatedAt,
+      recordIsPublic,
+      disclosureCollector,
       sanitizer,
     );
     const entry = createLayerEntry(obsLayer);
@@ -578,6 +677,7 @@ export function masaRecordToAuditum(
         genesisId,
         options.sourceGenesisIds ?? [],
         fallbackCreatedAt,
+        recordIsPublic,
         sanitizer,
       );
       const entry = createLayerEntry(derivationLayer);
@@ -602,6 +702,7 @@ export function masaRecordToAuditum(
         layerIdByEntityId,
         genesisId,
         fallbackCreatedAt,
+        recordIsPublic,
         sanitizer,
       );
       if (relationAnnotation !== undefined) {
@@ -618,6 +719,7 @@ export function masaRecordToAuditum(
         layerIdByEntityId,
         genesisId,
         fallbackCreatedAt,
+        recordIsPublic,
         sanitizer,
       );
       const entry = createLayerEntry(receiptAnnotation);
@@ -633,6 +735,8 @@ export function masaRecordToAuditum(
         layerIdByEntityId,
         genesisId,
         fallbackCreatedAt,
+        recordIsPublic,
+        disclosureCollector,
         sanitizer,
       );
       const entry = createLayerEntry(curatorialAnnotation);
@@ -646,6 +750,11 @@ export function masaRecordToAuditum(
     ...derivations,
     ...annotations,
   ];
+  const disclosures = disclosureCollector.entries();
+  const profiles: string[] =
+    disclosures.length > 0
+      ? [AUDITUM_GOVERNANCE_PROFILE_ID, MASA_AUDITUM_PROFILE_ID]
+      : [MASA_AUDITUM_PROFILE_ID];
   const headIds = computeDagHeadIds(layers);
 
   const logicalIds: string[] = [];
@@ -658,11 +767,11 @@ export function masaRecordToAuditum(
     }
   }
 
-  // Touch index once so callers can rely on duplicate-free indexing parity.
   void index.byId.size;
 
   return {
     profile: MASA_AUDITUM_PROFILE_ID,
+    profiles,
     recordId: record.id,
     masaVersion: record.masaVersion,
     ...(record.supersedes === undefined ? {} : { supersedes: record.supersedes }),
@@ -673,6 +782,8 @@ export function masaRecordToAuditum(
     derivations,
     annotations,
     layers,
+    disclosures,
+    media,
     mediaRefMap,
     logicalIds,
     redactedLocators: sanitizer.redactions,
@@ -682,6 +793,7 @@ export function masaRecordToAuditum(
 /**
  * Compose one or more MASA records (or pre-converted Auditum exports) into a
  * schema-valid `auditum.collection/1` document with `org.sonicfieldlabs.masa/1`.
+ * Enforces `auditum.collection/1` reference semantics before returning.
  */
 export function masaRecordsToAuditumCollection(
   inputs: readonly (MatterRecord | MasaAuditumRecordExport)[],
@@ -698,11 +810,13 @@ export function masaRecordsToAuditumCollection(
     );
   }
 
+  const sanitizer = new SanitizationTracker();
   const createdAt = normalizeUtcTimestamp(
     options.createdAt ?? exports[0]?.encounter.layer.created_at ?? "1970-01-01T00:00:00Z",
     "1970-01-01T00:00:00Z",
   );
   const collectionKind = options.collectionKind ?? "corpus";
+  const missingMemberPolicy = options.missingMemberPolicy ?? "surface_absence";
   const members: AuditumCollectionMember[] = [];
   const logicalIds: string[] = [];
   const genesisByRecordId = new Map<string, AuditumSha256Ref>();
@@ -725,7 +839,8 @@ export function masaRecordsToAuditumCollection(
 
   for (const absent of absentMembers) {
     assertSha256Ref(absent.genesisId, "absent member genesisId");
-    const safeReason = clampText(absent.absenceReason, 1024) || "Member absent.";
+    const safeReason =
+      clampText(sanitizer.sanitizePortableText(absent.absenceReason), 1024) || "Member absent.";
     members.push({
       genesis_id: absent.genesisId,
       status: absent.status,
@@ -733,7 +848,9 @@ export function masaRecordsToAuditumCollection(
       ...(absent.logicalIds && absent.logicalIds.length > 0
         ? { logical_ids: absent.logicalIds.filter(isPortableLogicalId) }
         : {}),
-      ...(absent.role === undefined ? {} : { role: clampText(absent.role, 128) }),
+      ...(absent.role === undefined
+        ? {}
+        : { role: clampText(sanitizer.sanitizePortableText(absent.role), 128) }),
     });
   }
 
@@ -769,14 +886,18 @@ export function masaRecordsToAuditumCollection(
     }),
   );
   const collectionId = clampText(
-    options.collectionId ?? `urn:sfl:masa:collection:${collectionDigest.slice(0, 24)}`,
+    sanitizer.sanitizePortableText(
+      options.collectionId ?? `urn:sfl:masa:collection:${collectionDigest.slice(0, 24)}`,
+    ),
     256,
   );
   const title = clampText(
-    options.title ??
-      (exports.length === 1
-        ? exports[0]!.encounter.layer.subject
-        : `MASA Auditum collection (${members.length} records)`),
+    sanitizer.sanitizePortableText(
+      options.title ??
+        (exports.length === 1
+          ? exports[0]!.encounter.layer.subject
+          : `MASA Auditum collection (${members.length} records)`),
+    ),
     512,
   );
 
@@ -784,11 +905,11 @@ export function masaRecordsToAuditumCollection(
     schema: AUDITUM_COLLECTION_SCHEMA,
     collection_id: collectionId,
     collection_kind: collectionKind,
-    missing_member_policy: options.missingMemberPolicy ?? "surface_absence",
+    missing_member_policy: missingMemberPolicy,
     title,
     ...(options.description === undefined
       ? {}
-      : { description: clampText(options.description, 4096) }),
+      : { description: clampText(sanitizer.sanitizePortableText(options.description), 4096) }),
     created_at: createdAt,
     profiles: [MASA_AUDITUM_PROFILE_ID],
     ...(logicalIds.length > 0 ? { logical_ids: logicalIds } : {}),
@@ -805,7 +926,91 @@ export function masaRecordsToAuditumCollection(
     },
   };
 
+  assertValidCollectionSemantics(collection);
   return collection;
+}
+
+function assertValidCollectionSemantics(collection: AuditumCollection): void {
+  const policy = collection.missing_member_policy ?? "surface_absence";
+  const memberIds = new Set<AuditumSha256Ref>();
+  const memberMeta = new Map<
+    AuditumSha256Ref,
+    { status: NonNullable<AuditumCollectionMember["status"]>; reason: string | undefined }
+  >();
+
+  for (const member of collection.members) {
+    assertSha256Ref(member.genesis_id, "collection member genesis_id");
+    const status = member.status ?? "present";
+    const prior = memberMeta.get(member.genesis_id);
+    if (prior !== undefined) {
+      if (prior.status !== status) {
+        throw new RangeError(
+          `MASA_AUDITUM_COLLECTION_CONFLICT: Member ${member.genesis_id} declares conflicting statuses.`,
+        );
+      }
+      if (prior.reason !== member.absence_reason) {
+        throw new RangeError(
+          `MASA_AUDITUM_COLLECTION_CONFLICT: Member ${member.genesis_id} declares conflicting absence reasons.`,
+        );
+      }
+    }
+    if (policy === "fail_closed" && status !== "present") {
+      throw new RangeError(
+        `MASA_AUDITUM_COLLECTION_FAIL_CLOSED: Member ${member.genesis_id} has status '${status}' under fail_closed policy.`,
+      );
+    }
+    if (status !== "present") {
+      if (typeof member.absence_reason !== "string" || member.absence_reason.trim().length === 0) {
+        throw new RangeError(
+          `MASA_AUDITUM_COLLECTION_ABSENCE_REASON: Non-present member ${member.genesis_id} requires absence_reason.`,
+        );
+      }
+    } else if (!member.head_ids || member.head_ids.length === 0) {
+      throw new RangeError(
+        `MASA_AUDITUM_COLLECTION_HEADS: Present member ${member.genesis_id} requires head_ids.`,
+      );
+    }
+    memberMeta.set(member.genesis_id, { status, reason: member.absence_reason });
+    memberIds.add(member.genesis_id);
+  }
+
+  for (const tie of collection.ties ?? []) {
+    if (!memberIds.has(tie.from_genesis_id) || !memberIds.has(tie.to_genesis_id)) {
+      throw new RangeError(
+        "MASA_AUDITUM_COLLECTION_UNDECLARED_TIE: Collection tie references an undeclared member.",
+      );
+    }
+    if (
+      tie.from_time_range_ms !== undefined &&
+      (!Number.isFinite(tie.from_time_range_ms[0]) ||
+        !Number.isFinite(tie.from_time_range_ms[1]) ||
+        tie.from_time_range_ms[0] < 0 ||
+        tie.from_time_range_ms[0] > tie.from_time_range_ms[1])
+    ) {
+      throw new RangeError(
+        "MASA_AUDITUM_COLLECTION_TIE_RANGE: Collection tie has invalid or reversed from_time_range_ms.",
+      );
+    }
+    if (
+      tie.to_time_range_ms !== undefined &&
+      (!Number.isFinite(tie.to_time_range_ms[0]) ||
+        !Number.isFinite(tie.to_time_range_ms[1]) ||
+        tie.to_time_range_ms[0] < 0 ||
+        tie.to_time_range_ms[0] > tie.to_time_range_ms[1])
+    ) {
+      throw new RangeError(
+        "MASA_AUDITUM_COLLECTION_TIE_RANGE: Collection tie has invalid or reversed to_time_range_ms.",
+      );
+    }
+  }
+
+  for (const move of collection.moves ?? []) {
+    if (move.genesis_id !== undefined && !memberIds.has(move.genesis_id)) {
+      throw new RangeError(
+        "MASA_AUDITUM_COLLECTION_UNDECLARED_MOVE: Collection move references an undeclared member.",
+      );
+    }
+  }
 }
 
 function buildEncounterLayer(
@@ -813,16 +1018,35 @@ function buildEncounterLayer(
   representations: readonly Representation[],
   mediaRefByRepId: ReadonlyMap<string, string>,
   fallbackCreatedAt: string,
+  recordIsPublic: boolean,
+  disclosureCollector: DisclosureCollector,
   sanitizer: SanitizationTracker,
-): AuditumEncounterLayer {
+): { layer: AuditumEncounterLayer; media: AuditumMediaEntry[] } {
   const primaryEncounter = record.encounters[0];
+  const disclosureIds: AuditumSha256Ref[] = [];
+  const attributedTo = clampText(record.createdBy || MASA_AUDITUM_PROFILE_ID, 512);
+
   const rawSubject =
     record.title ??
-    primaryEncounter?.question ??
+    (recordIsPublic ? primaryEncounter?.question : undefined) ??
     record.description ??
     `MASA MatterRecord ${record.id}`;
-  const subject =
-    clampText(sanitizer.sanitizeString(rawSubject) || `MASA MatterRecord ${record.id}`, 2048);
+  let cleanedSubject = sanitizer.sanitizePortableText(rawSubject);
+  if (containsPreciseCoordinates(cleanedSubject)) {
+    disclosureIds.push(
+      disclosureCollector.add(
+        "location",
+        {
+          record_id: record.id,
+          field: "subject",
+          text: cleanedSubject,
+        },
+        `masa:record:subject:${record.id}`,
+      ),
+    );
+    cleanedSubject = scrubCoordinatesFromText(cleanedSubject);
+  }
+  const subject = clampText(cleanedSubject || `MASA MatterRecord ${record.id}`, 2048);
 
   const occurredAt =
     primaryEncounter?.occurredAt === undefined
@@ -830,6 +1054,7 @@ function buildEncounterLayer(
       : normalizeUtcTimestamp(primaryEncounter.occurredAt, fallbackCreatedAt);
 
   const mediaRefs: string[] = [];
+  const mediaEntries: AuditumMediaEntry[] = [];
   const mediaBindings: AuditumMediaBinding[] = [];
   const repSummaries: JsonValue[] = [];
 
@@ -855,15 +1080,15 @@ function buildEncounterLayer(
     if (rep.availability === "withheld") anyWithheld = true;
 
     mediaRefs.push(mediaRef);
+    mediaEntries.push(buildRepresentationMediaEntry(rep, mediaRef, isAudio, attributedTo));
 
-    // Check locator safety so we count redactions and never leak local paths.
     if (rep.locator.state === "known" && typeof rep.locator.value === "string") {
       if (isUnsafeLocatorString(rep.locator.value)) {
         sanitizer.redactions += 1;
       }
     }
 
-    const integrityDigest = extractVerifiedSha256(rep.integrity);
+    const integrityDigest = extractSha256Integrity(rep.integrity);
     if (
       integrityDigest !== undefined &&
       rep.availability === "available" &&
@@ -888,36 +1113,47 @@ function buildEncounterLayer(
     };
     if (integrityDigest !== undefined) {
       summary.sha256 = integrityDigest.sha256;
+      summary.integrity_status = integrityDigest.status;
     }
     repSummaries.push(summary);
   }
 
   let mediaAbsence: AuditumAbsenceRecord | undefined;
   if (!anyAvailableAudio) {
+    // Post-capture withholding by policy maps to "unavailable" (Auditum reserves
+    // "refused" strictly for pre-capture refusal).
     const absenceKind: AuditumAbsenceKind = anyDeleted
       ? "forgotten"
       : anyWithheld
-        ? "refused"
+        ? "unavailable"
         : !anyAudio
           ? "non_audio"
           : "unavailable";
     const note = anyDeleted
       ? "Representation bytes were deleted under MASA policy; tombstone metadata only."
       : anyWithheld
-        ? "Representation media is withheld under MASA disclosure policy."
+        ? "Post-capture representation media is withheld under MASA disclosure policy."
         : !anyAudio
           ? "MASA record contains non-audio representations only."
           : "Representation bytes are not bundled or available in this MASA record.";
     mediaAbsence = {
       absence_kind: absenceKind,
-      attributed_to: clampText(record.createdBy || MASA_AUDITUM_PROFILE_ID, 512),
+      attributed_to: attributedTo,
       note,
     };
   }
 
   const captureApparatus = buildCaptureApparatus(primaryAudioRep, sanitizer);
-  const environment = buildEncounterEnvironment(record, primaryEncounter, sanitizer);
+  const environment = buildEncounterEnvironment(
+    record,
+    record.encounters,
+    recordIsPublic,
+    disclosureCollector,
+    disclosureIds,
+    sanitizer,
+  );
   const legacyDigests = buildLegacyDigests(record);
+  const recordIntegrity = extractSha256Integrity(record.integrity);
 
   const masaExt: Record<string, JsonValue> = {
     record_id: record.id,
@@ -938,6 +1174,13 @@ function buildEncounterLayer(
       disclosure: policy.disclosure,
     })),
   };
+  if (recordIntegrity !== undefined) {
+    masaExt.integrity_digest = {
+      algorithm: "sha-256",
+      digest: recordIntegrity.sha256,
+      status: recordIntegrity.status,
+    };
+  }
   if (record.supersedes !== undefined) {
     masaExt.supersedes = record.supersedes;
   }
@@ -952,22 +1195,68 @@ function buildEncounterLayer(
     };
   }
 
+  const uniqueDisclosures = uniqueStrings(disclosureIds);
+
   return {
-    schema: AUDITUM_LAYER_SCHEMA,
-    kind: "encounter",
-    parent_ids: [],
-    created_at: fallbackCreatedAt,
-    subject,
-    ...(occurredAt === undefined ? {} : { occurred_at: occurredAt }),
-    ...(mediaRefs.length > 0 ? { media_refs: mediaRefs } : {}),
-    ...(mediaAbsence === undefined ? {} : { media_absence: mediaAbsence }),
-    ...(captureApparatus === undefined ? {} : { capture_apparatus: captureApparatus }),
-    ...(environment === undefined ? {} : { environment }),
-    ...(mediaBindings.length > 0 ? { media_bindings: mediaBindings } : {}),
-    ...(legacyDigests.length > 0 ? { legacy_digests: legacyDigests } : {}),
-    ext: {
-      [MASA_AUDITUM_PROFILE_ID]: masaExt,
+    layer: {
+      schema: AUDITUM_LAYER_SCHEMA,
+      kind: "encounter",
+      parent_ids: [],
+      created_at: fallbackCreatedAt,
+      subject,
+      ...(occurredAt === undefined ? {} : { occurred_at: occurredAt }),
+      ...(mediaRefs.length > 0 ? { media_refs: mediaRefs } : {}),
+      ...(mediaAbsence === undefined ? {} : { media_absence: mediaAbsence }),
+      ...(captureApparatus === undefined ? {} : { capture_apparatus: captureApparatus }),
+      ...(environment === undefined ? {} : { environment }),
+      ...(mediaBindings.length > 0 ? { media_bindings: mediaBindings } : {}),
+      ...(uniqueDisclosures.length > 0 ? { disclosures: uniqueDisclosures } : {}),
+      ...(legacyDigests.length > 0 ? { legacy_digests: legacyDigests } : {}),
+      ext: {
+        [MASA_AUDITUM_PROFILE_ID]: masaExt,
+      },
     },
+    media: mediaEntries,
+  };
+}
+
+function buildRepresentationMediaEntry(
+  rep: Representation,
+  mediaRef: string,
+  isAudio: boolean,
+  attributedTo: string,
+): AuditumMediaEntry {
+  // Restricted Auditum media descriptors prohibit scheme-like colons (including urn:uuid:).
+  const safeAttributedTo = attributedTo.includes(":") ? MASA_AUDITUM_PROFILE_ID : attributedTo;
+  if (rep.availability === "deleted") {
+    return {
+      id: mediaRef,
+      status: "absent",
+      absence_kind: "forgotten",
+      attributed_to: safeAttributedTo,
+    };
+  }
+  if (rep.availability === "withheld") {
+    return {
+      id: mediaRef,
+      status: "withheld",
+      absence_kind: "unavailable",
+      attributed_to: safeAttributedTo,
+    };
+  }
+  if (!isAudio) {
+    return {
+      id: mediaRef,
+      status: "absent",
+      absence_kind: "non_audio",
+      attributed_to: safeAttributedTo,
+    };
+  }
+  return {
+    id: mediaRef,
+    status: "absent",
+    absence_kind: "unavailable",
+    attributed_to: safeAttributedTo,
   };
 }
 
@@ -980,18 +1269,34 @@ function buildListeningPassObservationLayer(
   mediaRefByRepId: ReadonlyMap<string, string>,
   genesisId: AuditumSha256Ref,
   fallbackCreatedAt: string,
+  recordIsPublic: boolean,
+  disclosureCollector: DisclosureCollector,
   sanitizer: SanitizationTracker,
 ): AuditumObservationLayer {
+  const disclosureIds: AuditumSha256Ref[] = [];
   const passActors = pass.actors
     .map((actorId) => actorsById.get(actorId))
     .filter((actor): actor is Actor => actor !== undefined);
   const primaryActor = passActors[0];
-  const listener = toAuditumActor(primaryActor, pass.actors[0] ?? record.createdBy, sanitizer);
+  const listener = toAuditumActor(
+    primaryActor,
+    pass.actors[0] ?? record.createdBy,
+    recordIsPublic,
+    sanitizer,
+  );
   const allHumanActors =
     passActors.length > 0 &&
     passActors.every(
       (actor) => actor.actorKind === "human" || actor.actorKind === "community",
     );
+
+  const claimPermissions: AuditumClaimPermissions = {
+    heard_allowed: allHumanActors,
+    measured_allowed: true,
+    inferred_allowed: true,
+    interpreted_allowed: true,
+    speculative_allowed: true,
+  };
 
   const aperture = aperturesById.get(pass.apertureRef);
   const primaryMediaRef = pass.representations
@@ -1009,9 +1314,19 @@ function buildListeningPassObservationLayer(
     primaryMediaRef !== undefined &&
     (hasTemporalClaimWindow || apertureTemporalRange !== undefined);
   const timeBasis: AuditumTimeBasis = anchoredToMedia ? "media_offset_ms" : "unanchored";
+  const passIsPublic = recordIsPublic && pass.disclosure === "public";
 
   const claimEvents: AuditumTierEvent[] = claims.map((claim) =>
-    claimToTierEvent(claim, allHumanActors, anchoredToMedia, sanitizer),
+    claimToTierEvent(
+      record,
+      claim,
+      claimPermissions,
+      anchoredToMedia,
+      passIsPublic && claim.disclosure === "public",
+      disclosureCollector,
+      disclosureIds,
+      sanitizer,
+    ),
   );
   const tiers: AuditumTier[] = [
     {
@@ -1030,11 +1345,11 @@ function buildListeningPassObservationLayer(
   }
   if (aperture !== undefined) {
     for (const blindSpot of aperture.blindSpots) {
-      const safe = clampText(sanitizer.sanitizeString(blindSpot), 1024);
+      const safe = clampText(sanitizer.sanitizePortableText(blindSpot), 1024);
       if (safe.length > 0) limits.push(safe);
     }
     for (const exclusion of aperture.exclusions) {
-      const safe = clampText(sanitizer.sanitizeString(exclusion), 1024);
+      const safe = clampText(sanitizer.sanitizePortableText(exclusion), 1024);
       if (safe.length > 0) limits.push(`Exclusion: ${safe}`);
     }
   }
@@ -1050,10 +1365,27 @@ function buildListeningPassObservationLayer(
         : "abstained";
 
   const listeningMode = clampText(pass.modes.join("+"), 128);
-  const noteSummary =
-    pass.notes === undefined
-      ? undefined
-      : clampText(sanitizer.sanitizeString(pass.notes), 8192) || undefined;
+  let noteSummary: string | undefined;
+  if (pass.notes !== undefined && pass.notes.trim().length > 0) {
+    const cleanedNote = sanitizer.sanitizePortableText(pass.notes);
+    if (passIsPublic && !containsPreciseCoordinates(cleanedNote)) {
+      noteSummary = clampText(cleanedNote, 8192) || undefined;
+    } else {
+      disclosureIds.push(
+        disclosureCollector.add(
+          containsPreciseCoordinates(cleanedNote) ? "location" : "private_note",
+          {
+            record_id: record.id,
+            listening_pass_id: pass.id,
+            notes: cleanedNote,
+          },
+          `masa:listening_pass:notes:${pass.id}`,
+        ),
+      );
+    }
+  }
+
+  const uniqueDisclosures = uniqueStrings(disclosureIds);
 
   return {
     schema: AUDITUM_LAYER_SCHEMA,
@@ -1066,17 +1398,12 @@ function buildListeningPassObservationLayer(
     ...(apparatus === undefined ? {} : { apparatus }),
     ...(listeningMode.length > 0 ? { listening_mode: listeningMode } : {}),
     target_kind: "representation",
-    claim_permissions: {
-      heard_allowed: allHumanActors,
-      measured_allowed: true,
-      inferred_allowed: true,
-      interpreted_allowed: true,
-      speculative_allowed: true,
-    },
+    claim_permissions: claimPermissions,
     telemetry: { status: telemetryStatus },
     tiers,
     ...(noteSummary === undefined ? {} : { summary: noteSummary }),
     ...(limits.length > 0 ? { limits } : {}),
+    ...(uniqueDisclosures.length > 0 ? { disclosures: uniqueDisclosures } : {}),
     ext: {
       [MASA_AUDITUM_PROFILE_ID]: {
         record_id: record.id,
@@ -1084,6 +1411,7 @@ function buildListeningPassObservationLayer(
         listening_pass_id: pass.id,
         encounter_ref: pass.encounterRef,
         aperture_ref: pass.apertureRef,
+        disclosure: pass.disclosure,
         modes: [...pass.modes],
         outcome: pass.outcome,
         claim_ids: claims.map((claim) => claim.id),
@@ -1104,10 +1432,10 @@ function buildAnalyticalObservationLayers(
   mediaRefByRepId: ReadonlyMap<string, string>,
   genesisId: AuditumSha256Ref,
   fallbackCreatedAt: string,
+  recordIsPublic: boolean,
+  disclosureCollector: DisclosureCollector,
   sanitizer: SanitizationTracker,
 ): Array<{ layer: AuditumObservationLayer; entityIds: string[] }> {
-  // Group measurements/regions/claims by target representation so media_offset_ms
-  // anchors cleanly to one media_ref whenever temporal bounds exist.
   interface Bucket {
     repId: string | undefined;
     measurements: Measurement[];
@@ -1142,6 +1470,7 @@ function buildAnalyticalObservationLayers(
   const results: Array<{ layer: AuditumObservationLayer; entityIds: string[] }> = [];
 
   for (const bucket of buckets.values()) {
+    const disclosureIds: AuditumSha256Ref[] = [];
     const mediaRef = bucket.repId === undefined ? undefined : mediaRefByRepId.get(bucket.repId);
     const hasTemporalAnchor =
       mediaRef !== undefined &&
@@ -1156,7 +1485,15 @@ function buildAnalyticalObservationLayers(
       bucket.claims[0]?.actor ??
       record.createdBy;
     const actor = actorsById.get(firstActorId);
-    const listener = toAnalyticalAuditumActor(actor, firstActorId, sanitizer);
+    const listener = toAuditumActor(actor, firstActorId, recordIsPublic, sanitizer);
+
+    const claimPermissions: AuditumClaimPermissions = {
+      heard_allowed: false,
+      measured_allowed: true,
+      inferred_allowed: true,
+      interpreted_allowed: true,
+      speculative_allowed: bucket.claims.some((c) => c.kind === "speculative"),
+    };
 
     const tiers: AuditumTier[] = [];
     if (bucket.measurements.length > 0) {
@@ -1164,7 +1501,7 @@ function buildAnalyticalObservationLayers(
         name: "measurements",
         description: "MASA measurements (analytical; not human hearing claims)",
         events: bucket.measurements.map((measurement) =>
-          measurementToTierEvent(measurement, hasTemporalAnchor, sanitizer),
+          measurementToTierEvent(measurement, claimPermissions, hasTemporalAnchor, sanitizer),
         ),
       });
     }
@@ -1173,7 +1510,7 @@ function buildAnalyticalObservationLayers(
         name: "regions",
         description: "MASA regions, temporal segments, and grains",
         events: bucket.regions.map((region) =>
-          regionToTierEvent(region, hasTemporalAnchor, sanitizer),
+          regionToTierEvent(region, claimPermissions, hasTemporalAnchor, sanitizer),
         ),
       });
     }
@@ -1182,7 +1519,16 @@ function buildAnalyticalObservationLayers(
         name: "claims",
         description: "MASA analytical claims",
         events: bucket.claims.map((claim) =>
-          claimToTierEvent(claim, false, hasTemporalAnchor, sanitizer),
+          claimToTierEvent(
+            record,
+            claim,
+            claimPermissions,
+            hasTemporalAnchor,
+            recordIsPublic && claim.disclosure === "public",
+            disclosureCollector,
+            disclosureIds,
+            sanitizer,
+          ),
         ),
       });
     }
@@ -1199,6 +1545,8 @@ function buildAnalyticalObservationLayers(
       ...bucket.claims.map((c) => c.id),
     ];
 
+    const uniqueDisclosures = uniqueStrings(disclosureIds);
+
     const layer: AuditumObservationLayer = {
       schema: AUDITUM_LAYER_SCHEMA,
       kind: "observation",
@@ -1208,17 +1556,12 @@ function buildAnalyticalObservationLayers(
       time_basis: timeBasis,
       ...(hasTemporalAnchor && mediaRef !== undefined ? { media_ref: mediaRef } : {}),
       target_kind: "representation",
-      claim_permissions: {
-        heard_allowed: false,
-        measured_allowed: true,
-        inferred_allowed: true,
-        interpreted_allowed: true,
-        speculative_allowed: bucket.claims.some((c) => c.kind === "speculative"),
-      },
+      claim_permissions: claimPermissions,
       tiers,
       limits: [
         "Analytical measurements and regions do not constitute human hearing claims (heard_allowed: false).",
       ],
+      ...(uniqueDisclosures.length > 0 ? { disclosures: uniqueDisclosures } : {}),
       ext: {
         [MASA_AUDITUM_PROFILE_ID]: {
           record_id: record.id,
@@ -1243,38 +1586,62 @@ function buildExternalObservationLayer(
   actorsById: ReadonlyMap<string, Actor>,
   genesisId: AuditumSha256Ref,
   fallbackCreatedAt: string,
+  recordIsPublic: boolean,
+  disclosureCollector: DisclosureCollector,
   sanitizer: SanitizationTracker,
 ): AuditumObservationLayer {
+  const disclosureIds: AuditumSha256Ref[] = [];
   const softwareActor =
     [...actorsById.values()].find(
       (actor) => actor.actorKind === "instrument" || actor.actorKind === "software",
     ) ?? actorsById.get(record.createdBy);
+  const publicLabel =
+    recordIsPublic &&
+    softwareActor?.disclosure === "public" &&
+    softwareActor.name?.state === "known" &&
+    typeof softwareActor.name.value === "string"
+      ? clampText(sanitizer.sanitizePortableText(softwareActor.name.value), 256)
+      : undefined;
   const listener: AuditumActor = {
     type: "sensor",
     id: clampText(softwareActor?.id ?? record.createdBy, 512),
-    ...(softwareActor?.name?.state === "known" && typeof softwareActor.name.value === "string"
-      ? { label: clampText(sanitizer.sanitizeString(softwareActor.name.value), 256) }
-      : {}),
+    ...(publicLabel === undefined || publicLabel.length === 0 ? {} : { label: publicLabel }),
   };
+
+  const claimPermissions: AuditumClaimPermissions = {
+    heard_allowed: false,
+    measured_allowed: true,
+    inferred_allowed: true,
+    interpreted_allowed: true,
+    speculative_allowed: true,
+  };
+
+  const observationModes: Record<string, JsonValue> = {};
 
   const events: AuditumTierEvent[] = masaObservations.map((obs) => {
     const startUtc = normalizeUtcTimestamp(obs.observedAt, fallbackCreatedAt);
-    const qualified = mapQualifiedValue(obs.value, sanitizer);
+    const obsIsPublic = recordIsPublic && obs.disclosure === "public";
     const unit =
       obs.unit.state === "known" && typeof obs.unit.value === "string"
-        ? clampText(obs.unit.value, 64)
+        ? clampText(sanitizer.sanitizePortableText(obs.unit.value), 64)
         : undefined;
-    const basis = mapObservationEpistemicBasis(obs.epistemicStatus);
+    const basis = enforceClaimPermissionsBasis(
+      mapObservationEpistemicBasis(obs.epistemicStatus),
+      claimPermissions,
+    );
+    if (obs.epistemicStatus !== undefined) {
+      observationModes[obs.id] = obs.epistemicStatus;
+    }
 
     const uncertaintyParts: string[] = [];
     if (obs.freshness.status !== "current") {
       uncertaintyParts.push(
-        `freshness:${obs.freshness.status}${obs.freshness.reason ? ` (${sanitizer.sanitizeString(obs.freshness.reason)})` : ""}`,
+        `freshness:${obs.freshness.status}${obs.freshness.reason ? ` (${sanitizer.sanitizePortableText(obs.freshness.reason)})` : ""}`,
       );
     }
     if (obs.health.status !== "healthy") {
       uncertaintyParts.push(
-        `health:${obs.health.status}${obs.health.reason ? ` (${sanitizer.sanitizeString(obs.health.reason)})` : ""}`,
+        `health:${obs.health.status}${obs.health.reason ? ` (${sanitizer.sanitizePortableText(obs.health.reason)})` : ""}`,
       );
     }
     const uncertainty =
@@ -1282,25 +1649,73 @@ function buildExternalObservationLayer(
         ? clampText(uncertaintyParts.join("; "), 1024)
         : undefined;
 
+    if (obs.value.state === "known") {
+      const sanitizedValue = sanitizer.sanitizeValue(obs.value.value);
+      if (!obsIsPublic || containsPreciseCoordinates(sanitizedValue)) {
+        disclosureIds.push(
+          disclosureCollector.add(
+            containsPreciseCoordinates(sanitizedValue) ? "location" : "private_note",
+            {
+              record_id: record.id,
+              observation_id: obs.id,
+              field: obs.field,
+              disclosure: obs.disclosure,
+              value: sanitizedValue,
+            },
+            `masa:observation:${obs.id}`,
+          ),
+        );
+        return {
+          label: clampText(sanitizer.sanitizePortableText(obs.field) || obs.id, 1024),
+          start_utc: startUtc,
+          value_status: "withheld",
+          absence_reason: clampText(
+            `MASA observation disclosure is '${obs.disclosure}' on '${record.disclosure}' record; payload isolated in Merkle disclosure.`,
+            1024,
+          ),
+          ...(unit === undefined || unit.length === 0 ? {} : { unit }),
+          basis,
+          ...(uncertainty === undefined ? {} : { uncertainty }),
+          notes: clampText(
+            `source:${obs.sourceRef}; method:${sanitizer.sanitizePortableText(obs.method.name)}`,
+            4096,
+          ),
+        };
+      }
+
+      return {
+        label: clampText(sanitizer.sanitizePortableText(obs.field) || obs.id, 1024),
+        start_utc: startUtc,
+        value: sanitizedValue,
+        value_status: "known",
+        ...(unit === undefined || unit.length === 0 ? {} : { unit }),
+        basis,
+        ...(uncertainty === undefined ? {} : { uncertainty }),
+        notes: clampText(
+          `source:${obs.sourceRef}; method:${sanitizer.sanitizePortableText(obs.method.name)}`,
+          4096,
+        ),
+      };
+    }
+
+    const qualified = mapQualifiedValue(obs.value, sanitizer);
     return {
-      label: clampText(obs.field, 1024),
+      label: clampText(sanitizer.sanitizePortableText(obs.field) || obs.id, 1024),
       start_utc: startUtc,
-      ...(qualified.value === undefined ? {} : { value: qualified.value }),
       value_status: qualified.valueStatus,
-      ...(qualified.absenceReason === undefined
-        ? {}
-        : { absence_reason: qualified.absenceReason }),
+      absence_reason: qualified.absenceReason,
       ...(unit === undefined || unit.length === 0 ? {} : { unit }),
       basis,
       ...(uncertainty === undefined ? {} : { uncertainty }),
       notes: clampText(
-        `source:${obs.sourceRef}; method:${sanitizer.sanitizeString(obs.method.name)}`,
+        `source:${obs.sourceRef}; method:${sanitizer.sanitizePortableText(obs.method.name)}`,
         4096,
       ),
     };
   });
 
   const latestObservedAt = masaObservations.at(-1)?.observedAt ?? fallbackCreatedAt;
+  const uniqueDisclosures = uniqueStrings(disclosureIds);
 
   return {
     schema: AUDITUM_LAYER_SCHEMA,
@@ -1309,13 +1724,7 @@ function buildExternalObservationLayer(
     created_at: normalizeUtcTimestamp(latestObservedAt, fallbackCreatedAt),
     listener,
     time_basis: "utc_iso",
-    claim_permissions: {
-      heard_allowed: false,
-      measured_allowed: true,
-      inferred_allowed: true,
-      interpreted_allowed: true,
-      speculative_allowed: true,
-    },
+    claim_permissions: claimPermissions,
     tiers: [
       {
         name: "observations",
@@ -1324,14 +1733,18 @@ function buildExternalObservationLayer(
       },
     ],
     limits: [
-      "External and sensor observations carry heard_allowed: false and preserve MASA freshness/health without substituting zero for absent data.",
+      "External and sensor observations carry heard_allowed: false and preserve MASA freshness and health without substituting zero for absent data.",
     ],
+    ...(uniqueDisclosures.length > 0 ? { disclosures: uniqueDisclosures } : {}),
     ext: {
       [MASA_AUDITUM_PROFILE_ID]: {
         record_id: record.id,
         entity_kind: "observations",
         observation_ids: masaObservations.map((obs) => obs.id),
         source_refs: [...new Set(masaObservations.map((obs) => obs.sourceRef))],
+        ...(Object.keys(observationModes).length > 0
+          ? { observation_epistemic_statuses: observationModes }
+          : {}),
       },
     },
   };
@@ -1346,10 +1759,11 @@ function buildDerivationLayer(
   genesisId: AuditumSha256Ref,
   extraSourceGenesisIds: readonly AuditumSha256Ref[],
   fallbackCreatedAt: string,
+  recordIsPublic: boolean,
   sanitizer: SanitizationTracker,
 ): AuditumDerivationLayer {
   const actorId = receipt.actors[0] ?? record.createdBy;
-  const actor = toAuditumActor(actorsById.get(actorId), actorId, sanitizer);
+  const actor = toAuditumActor(actorsById.get(actorId), actorId, recordIsPublic, sanitizer);
   const inputMediaRefs = uniqueStrings(
     receipt.inputs
       .map((id) => mediaRefByRepId.get(id))
@@ -1366,13 +1780,19 @@ function buildDerivationLayer(
   ]);
 
   const sanitizedParams = sanitizer.sanitizeObject(receipt.parameters);
-  const sanitizedDeterminism = sanitizer.sanitizeObject(receipt.determinism);
+  const sanitizedDeterminism = sanitizer.sanitizeObject(
+    receipt.determinism as Record<string, unknown>,
+  );
   const newSubject =
     receipt.effectClass === "generate" || receipt.operationType === "matter.generate";
 
   let promptSha256: string | undefined;
   const promptField = receipt.parameters.prompt;
-  if (isJsonObject(promptField) && promptField.state === "known" && typeof promptField.value === "string") {
+  if (
+    isJsonObject(promptField) &&
+    promptField.state === "known" &&
+    typeof promptField.value === "string"
+  ) {
     promptSha256 = sha256HexUtf8(promptField.value);
   }
 
@@ -1381,10 +1801,13 @@ function buildDerivationLayer(
     const versionVal =
       receipt.tool.value.version.state === "known" &&
       typeof receipt.tool.value.version.value === "string"
-        ? clampText(sanitizer.sanitizeString(receipt.tool.value.version.value), 128)
+        ? clampText(sanitizer.sanitizePortableText(receipt.tool.value.version.value), 128)
         : undefined;
     software = {
-      name: clampText(sanitizer.sanitizeString(receipt.tool.value.name) || receipt.tool.value.id, 256),
+      name: clampText(
+        sanitizer.sanitizePortableText(receipt.tool.value.name) || receipt.tool.value.id,
+        256,
+      ),
       ...(versionVal === undefined || versionVal.length === 0 ? {} : { version: versionVal }),
     };
   }
@@ -1392,7 +1815,7 @@ function buildDerivationLayer(
   const warningNote =
     receipt.warnings.length > 0
       ? clampText(
-          receipt.warnings.map((w) => sanitizer.sanitizeString(w)).join("; "),
+          receipt.warnings.map((w) => sanitizer.sanitizePortableText(w)).join("; "),
           4096,
         )
       : undefined;
@@ -1430,8 +1853,8 @@ function buildDerivationLayer(
           result: receipt.policyEvaluation.result,
           policy_refs: [...receipt.policyEvaluation.policyRefs],
         },
-        warnings: receipt.warnings.map((w) => sanitizer.sanitizeString(w)),
-        errors: receipt.errors.map((e) => sanitizer.sanitizeString(e)),
+        warnings: receipt.warnings.map((w) => sanitizer.sanitizePortableText(w)),
+        errors: receipt.errors.map((e) => sanitizer.sanitizePortableText(e)),
       },
     },
   };
@@ -1445,6 +1868,7 @@ function buildRelationsAnnotationLayer(
   layerIdByEntityId: ReadonlyMap<string, AuditumSha256Ref>,
   genesisId: AuditumSha256Ref,
   fallbackCreatedAt: string,
+  recordIsPublic: boolean,
   sanitizer: SanitizationTracker,
 ): AuditumAnnotationLayer | undefined {
   const mappedRelations: AuditumAnnotationRelation[] = [];
@@ -1470,7 +1894,6 @@ function buildRelationsAnnotationLayer(
     });
   }
 
-  // Record explicit MASA plural alternative claims without resolving them.
   const seenPairs = new Set<string>();
   for (const claim of claims) {
     for (const altId of claim.alternativeClaimRefs ?? []) {
@@ -1487,10 +1910,7 @@ function buildRelationsAnnotationLayer(
         target_genesis_id: genesisId,
         ...(targetLayer === undefined ? {} : { target_layer_id: targetLayer }),
         ...(isPortableLogicalId(altId) ? { target_logical_id: clampText(altId, 512) } : {}),
-        note: clampText(
-          `Unresolved plural MASA claims: ${claim.id} <-> ${altId}`,
-          2048,
-        ),
+        note: clampText(`Unresolved plural MASA claims: ${claim.id} <-> ${altId}`, 2048),
       });
     }
   }
@@ -1509,7 +1929,7 @@ function buildRelationsAnnotationLayer(
     target_layer_ids: targets,
     annotation_type: "relation",
     created_at: normalizeUtcTimestamp(createdAt, fallbackCreatedAt),
-    actor: toAuditumActor(actorsById.get(actorId), actorId, sanitizer),
+    actor: toAuditumActor(actorsById.get(actorId), actorId, recordIsPublic, sanitizer),
     title: "MASA lineage and claim relations",
     relations: mappedRelations,
     ext: {
@@ -1529,6 +1949,7 @@ function buildReceiptsAttestationLayer(
   layerIdByEntityId: ReadonlyMap<string, AuditumSha256Ref>,
   genesisId: AuditumSha256Ref,
   fallbackCreatedAt: string,
+  recordIsPublic: boolean,
   sanitizer: SanitizationTracker,
 ): AuditumAnnotationLayer {
   const targetLayerIds = new Set<AuditumSha256Ref>([genesisId]);
@@ -1549,7 +1970,7 @@ function buildReceiptsAttestationLayer(
     ...(receipt.warnings.length > 0
       ? {
           note: clampText(
-            receipt.warnings.map((w) => sanitizer.sanitizeString(w)).join("; "),
+            receipt.warnings.map((w) => sanitizer.sanitizePortableText(w)).join("; "),
             2048,
           ),
         }
@@ -1563,8 +1984,8 @@ function buildReceiptsAttestationLayer(
     target_layer_ids: targets,
     annotation_type: "attestation",
     created_at: normalizeUtcTimestamp(createdAt, fallbackCreatedAt),
-    actor: toAuditumActor(actorsById.get(actorId), actorId, sanitizer),
-    title: "MASA operation receipts (non-derivation / not-performed attestations)",
+    actor: toAuditumActor(actorsById.get(actorId), actorId, recordIsPublic, sanitizer),
+    title: "MASA operation receipts (non-derivation and not-performed attestations)",
     evaluations,
     ext: {
       [MASA_AUDITUM_PROFILE_ID]: {
@@ -1577,8 +1998,8 @@ function buildReceiptsAttestationLayer(
           effect_class: receipt.effectClass,
           final_status: receipt.finalStatus,
           policy_result: receipt.policyEvaluation.result,
-          warnings: receipt.warnings.map((w) => sanitizer.sanitizeString(w)),
-          errors: receipt.errors.map((e) => sanitizer.sanitizeString(e)),
+          warnings: receipt.warnings.map((w) => sanitizer.sanitizePortableText(w)),
+          errors: receipt.errors.map((e) => sanitizer.sanitizePortableText(e)),
         })),
       },
     },
@@ -1593,8 +2014,11 @@ function buildMappingsAndContextsAnnotationLayer(
   layerIdByEntityId: ReadonlyMap<string, AuditumSha256Ref>,
   genesisId: AuditumSha256Ref,
   fallbackCreatedAt: string,
+  recordIsPublic: boolean,
+  disclosureCollector: DisclosureCollector,
   sanitizer: SanitizationTracker,
 ): AuditumAnnotationLayer {
+  const disclosureIds: AuditumSha256Ref[] = [];
   const targetLayerIds = new Set<AuditumSha256Ref>([genesisId]);
   for (const mapping of mappings) {
     for (const obsRef of mapping.sourceObservationRefs) {
@@ -1609,14 +2033,56 @@ function buildMappingsAndContextsAnnotationLayer(
   const notes: string[] = [];
   for (const mapping of mappings) {
     notes.push(
-      `Mapping ${mapping.sourceField} -> ${mapping.target} (${mapping.curve}, missingData:${mapping.missingData}): ${sanitizer.sanitizeString(mapping.epistemicNote)}`,
+      `Mapping ${mapping.sourceField} -> ${mapping.target} (${mapping.curve}, missingData:${mapping.missingData}): ${sanitizer.sanitizePortableText(mapping.epistemicNote)}`,
     );
   }
+
+  const publicContexts: JsonValue[] = [];
   for (const ctx of contexts) {
-    notes.push(
-      `Context [${ctx.contextKind}/${ctx.claimStatus}]: ${sanitizer.sanitizeString(ctx.applicability)}`,
-    );
+    const ctxIsPublic = recordIsPublic && ctx.disclosure === "public";
+    const sanitizedApplicability = sanitizer.sanitizePortableText(ctx.applicability);
+    const hasCoords =
+      containsPreciseCoordinates(ctx.content) ||
+      containsPreciseCoordinates(ctx.position) ||
+      containsPreciseCoordinates(sanitizedApplicability);
+
+    if (!ctxIsPublic || hasCoords) {
+      disclosureIds.push(
+        disclosureCollector.add(
+          hasCoords || ctx.contextKind === "territorial" || ctx.contextKind === "ecological"
+            ? "location"
+            : "private_note",
+          {
+            record_id: record.id,
+            context_id: ctx.id,
+            context_kind: ctx.contextKind,
+            disclosure: ctx.disclosure,
+            applicability: sanitizedApplicability,
+            ...(ctx.content === undefined ? {} : { content: sanitizer.sanitizeValue(ctx.content) }),
+          },
+          `masa:context:${ctx.id}`,
+        ),
+      );
+      publicContexts.push({
+        id: ctx.id,
+        context_kind: ctx.contextKind,
+        claim_status: ctx.claimStatus,
+        disclosure: ctx.disclosure,
+        content_isolated: true,
+      });
+    } else {
+      notes.push(`Context [${ctx.contextKind}, ${ctx.claimStatus}]: ${sanitizedApplicability}`);
+      publicContexts.push({
+        id: ctx.id,
+        context_kind: ctx.contextKind,
+        claim_status: ctx.claimStatus,
+        disclosure: ctx.disclosure,
+        applicability: sanitizedApplicability,
+      });
+    }
   }
+
+  const uniqueDisclosures = uniqueStrings(disclosureIds);
 
   return {
     schema: AUDITUM_LAYER_SCHEMA,
@@ -1625,9 +2091,10 @@ function buildMappingsAndContextsAnnotationLayer(
     target_layer_ids: targets,
     annotation_type: "curatorial",
     created_at: normalizeUtcTimestamp(createdAt, fallbackCreatedAt),
-    actor: toAuditumActor(actorsById.get(actorId), actorId, sanitizer),
+    actor: toAuditumActor(actorsById.get(actorId), actorId, recordIsPublic, sanitizer),
     title: "MASA mappings and situated contexts",
     ...(notes.length > 0 ? { note: clampText(notes.join("\n"), 8192) } : {}),
+    ...(uniqueDisclosures.length > 0 ? { disclosures: uniqueDisclosures } : {}),
     ext: {
       [MASA_AUDITUM_PROFILE_ID]: {
         record_id: record.id,
@@ -1641,53 +2108,46 @@ function buildMappingsAndContextsAnnotationLayer(
           curve: mapping.curve,
           smoothing_ms: mapping.smoothingMs,
           missing_data: mapping.missingData,
-          epistemic_note: sanitizer.sanitizeString(mapping.epistemicNote),
+          epistemic_note: sanitizer.sanitizePortableText(mapping.epistemicNote),
         })),
-        contexts: contexts.map((ctx) => ({
-          id: ctx.id,
-          context_kind: ctx.contextKind,
-          claim_status: ctx.claimStatus,
-          disclosure: ctx.disclosure,
-          applicability: sanitizer.sanitizeString(ctx.applicability),
-        })),
+        contexts: publicContexts,
       },
     },
   };
 }
 
 function claimToTierEvent(
+  record: MatterRecord,
   claim: Claim,
-  heardAllowed: boolean,
+  claimPermissions: AuditumClaimPermissions,
   anchoredToMedia: boolean,
+  claimIsPublic: boolean,
+  disclosureCollector: DisclosureCollector,
+  disclosureIds: AuditumSha256Ref[],
   sanitizer: SanitizationTracker,
 ): AuditumTierEvent {
-  const rawLabel =
-    typeof claim.content === "string" && claim.content.trim().length > 0
-      ? claim.content
-      : `${claim.kind}:${claim.id}`;
-  const label = clampText(sanitizer.sanitizeString(rawLabel) || `${claim.kind}:${claim.id}`, 1024);
-
   const timeRange =
     anchoredToMedia && claim.window !== undefined ? toWindowMsRange(claim.window) : undefined;
+  const heardAllowed = claimPermissions.heard_allowed !== false;
 
-  let basis: AuditumClaimBasis;
+  let rawBasis: AuditumClaimBasis;
   const uncertaintyParts = claim.uncertainty
-    .map((item) => sanitizer.sanitizeString(item))
+    .map((item) => sanitizer.sanitizePortableText(item))
     .filter((item) => item.length > 0);
 
   if (claim.kind === "heard") {
     if (heardAllowed) {
-      basis = "observed";
+      rawBasis = "observed";
     } else {
-      // Never fabricate human hearing on a machine/analytical layer.
-      basis = "inferred";
+      rawBasis = "inferred";
       uncertaintyParts.push(
-        "Source MASA claim kind 'heard' downgraded to 'inferred' because heard_allowed is false for non-human/analytical observations.",
+        "Source MASA claim kind 'heard' downgraded to 'inferred' because heard_allowed is false for non-human or analytical observations.",
       );
     }
   } else {
-    basis = claim.kind;
+    rawBasis = claim.kind;
   }
+  const basis = enforceClaimPermissionsBasis(rawBasis, claimPermissions);
 
   let confidence: number | undefined;
   let confidenceKind: AuditumConfidenceKind = "not_provided";
@@ -1712,6 +2172,68 @@ function claimToTierEvent(
       : claim.content !== undefined
         ? sanitizer.sanitizeValue(claim.content)
         : undefined;
+  const hasCoords =
+    containsPreciseCoordinates(sanitizedValue) ||
+    containsPreciseCoordinates(claim.position);
+
+  // Enforce MASA disclosure boundary: isolate non-public claims or coordinate-bearing
+  // claim payloads into Merkle-isolated disclosures rather than emitting them in public layers.
+  if (!claimIsPublic || hasCoords) {
+    const disclosurePayload: Record<string, JsonValue> = {
+      record_id: record.id,
+      claim_id: claim.id,
+      kind: claim.kind,
+      disclosure: claim.disclosure,
+      method: sanitizer.sanitizePortableText(claim.method.name),
+    };
+    if (claim.content !== undefined) {
+      disclosurePayload.content = sanitizer.sanitizeValue(claim.content);
+    }
+    if (claim.value !== undefined) {
+      disclosurePayload.value = sanitizer.sanitizeValue(claim.value);
+    }
+    if (claim.position !== undefined && claim.position.state === "known") {
+      disclosurePayload.position = sanitizer.sanitizeValue(claim.position.value);
+    }
+    if (uncertaintyParts.length > 0) {
+      disclosurePayload.uncertainty = uncertaintyParts;
+    }
+    disclosureIds.push(
+      disclosureCollector.add(
+        hasCoords ? "location" : "private_note",
+        disclosurePayload,
+        `masa:claim:${claim.id}`,
+      ),
+    );
+    return {
+      label: clampText(`masa:claim:${claim.id}`, 1024),
+      ...(timeRange === undefined ? {} : { start_ms: timeRange[0], end_ms: timeRange[1] }),
+      value_status: "withheld",
+      absence_reason: clampText(
+        `MASA claim disclosure is '${claim.disclosure}' on '${record.disclosure}' record; claim content isolated in Merkle disclosure.`,
+        1024,
+      ),
+      ...(claim.unit === undefined || claim.unit.trim().length === 0
+        ? {}
+        : { unit: clampText(sanitizer.sanitizePortableText(claim.unit), 64) }),
+      ...(confidence === undefined ? {} : { confidence }),
+      confidence_kind: confidenceKind,
+      basis,
+      notes: clampText(
+        `masa:Claim ${claim.id}; method:${sanitizer.sanitizePortableText(claim.method.name)}`,
+        4096,
+      ),
+    };
+  }
+
+  const rawLabel =
+    typeof claim.content === "string" && claim.content.trim().length > 0
+      ? claim.content
+      : `${claim.kind}:${claim.id}`;
+  const label = clampText(
+    sanitizer.sanitizePortableText(rawLabel) || `${claim.kind}:${claim.id}`,
+    1024,
+  );
 
   return {
     label,
@@ -1721,7 +2243,7 @@ function claimToTierEvent(
       : { value: sanitizedValue, value_status: "known" as const }),
     ...(claim.unit === undefined || claim.unit.trim().length === 0
       ? {}
-      : { unit: clampText(claim.unit, 64) }),
+      : { unit: clampText(sanitizer.sanitizePortableText(claim.unit), 64) }),
     ...(confidence === undefined ? {} : { confidence }),
     confidence_kind: confidenceKind,
     ...(uncertaintyParts.length > 0
@@ -1729,7 +2251,7 @@ function claimToTierEvent(
       : {}),
     basis,
     notes: clampText(
-      `masa:Claim ${claim.id}; method:${sanitizer.sanitizeString(claim.method.name)}`,
+      `masa:Claim ${claim.id}; method:${sanitizer.sanitizePortableText(claim.method.name)}`,
       4096,
     ),
   };
@@ -1737,6 +2259,7 @@ function claimToTierEvent(
 
 function measurementToTierEvent(
   measurement: Measurement,
+  claimPermissions: AuditumClaimPermissions,
   anchoredToMedia: boolean,
   sanitizer: SanitizationTracker,
 ): AuditumTierEvent {
@@ -1744,21 +2267,23 @@ function measurementToTierEvent(
   const uncertainty =
     measurement.uncertainty.length > 0
       ? clampText(
-          measurement.uncertainty.map((u) => sanitizer.sanitizeString(u)).join("; "),
+          measurement.uncertainty.map((u) => sanitizer.sanitizePortableText(u)).join("; "),
           1024,
         )
       : undefined;
 
   return {
-    label: clampText(sanitizer.sanitizeString(measurement.metric) || measurement.id, 1024),
+    label: clampText(sanitizer.sanitizePortableText(measurement.metric) || measurement.id, 1024),
     ...(timeRange === undefined ? {} : { start_ms: timeRange[0], end_ms: timeRange[1] }),
     value: sanitizer.sanitizeValue(measurement.value),
     value_status: "known",
-    ...(measurement.unit.trim().length > 0 ? { unit: clampText(measurement.unit, 64) } : {}),
-    basis: "measured",
+    ...(measurement.unit.trim().length > 0
+      ? { unit: clampText(sanitizer.sanitizePortableText(measurement.unit), 64) }
+      : {}),
+    basis: enforceClaimPermissionsBasis("measured", claimPermissions),
     ...(uncertainty === undefined || uncertainty.length === 0 ? {} : { uncertainty }),
     notes: clampText(
-      `masa:Measurement ${measurement.id}; method:${sanitizer.sanitizeString(measurement.method.name)}`,
+      `masa:Measurement ${measurement.id}; method:${sanitizer.sanitizePortableText(measurement.method.name)}`,
       4096,
     ),
   };
@@ -1766,6 +2291,7 @@ function measurementToTierEvent(
 
 function regionToTierEvent(
   region: Region,
+  claimPermissions: AuditumClaimPermissions,
   anchoredToMedia: boolean,
   sanitizer: SanitizationTracker,
 ): AuditumTierEvent {
@@ -1777,18 +2303,23 @@ function regionToTierEvent(
   const uncertainty =
     region.uncertainty.length > 0
       ? clampText(
-          region.uncertainty.map((u) => sanitizer.sanitizeString(u)).join("; "),
+          region.uncertainty.map((u) => sanitizer.sanitizePortableText(u)).join("; "),
           1024,
         )
       : undefined;
 
   return {
-    label: clampText(sanitizer.sanitizeString(rawLabel) || `${region.basis}:${region.id}`, 1024),
+    label: clampText(
+      sanitizer.sanitizePortableText(rawLabel) || `${region.basis}:${region.id}`,
+      1024,
+    ),
     ...(timeRange === undefined ? {} : { start_ms: timeRange[0], end_ms: timeRange[1] }),
     value: sanitizer.sanitizeObject(region.bounds),
     value_status: "known",
-    ...(unit === undefined || unit.trim().length === 0 ? {} : { unit: clampText(unit, 64) }),
-    basis: mapRegionBasis(region.basis),
+    ...(unit === undefined || unit.trim().length === 0
+      ? {}
+      : { unit: clampText(sanitizer.sanitizePortableText(unit), 64) }),
+    basis: enforceClaimPermissionsBasis(mapRegionBasis(region.basis), claimPermissions),
     ...(uncertainty === undefined || uncertainty.length === 0 ? {} : { uncertainty }),
     notes: clampText(`masa:Region ${region.id} (basis:${region.basis})`, 4096),
   };
@@ -1817,10 +2348,10 @@ function buildCaptureApparatus(
 
   const noteParts: string[] = [];
   if (audio.encoding.state === "known" && typeof audio.encoding.value === "string") {
-    noteParts.push(`encoding: ${sanitizer.sanitizeString(audio.encoding.value)}`);
+    noteParts.push(`encoding: ${sanitizer.sanitizePortableText(audio.encoding.value)}`);
   }
   if (audio.spatialFormat.state === "known" && typeof audio.spatialFormat.value === "string") {
-    noteParts.push(`spatial: ${sanitizer.sanitizeString(audio.spatialFormat.value)}`);
+    noteParts.push(`spatial: ${sanitizer.sanitizePortableText(audio.spatialFormat.value)}`);
   }
   if (audio.bitDepth?.state === "known" && typeof audio.bitDepth.value === "number") {
     noteParts.push(`bitDepth: ${audio.bitDepth.value}`);
@@ -1843,21 +2374,45 @@ function buildCaptureApparatus(
 
 function buildEncounterEnvironment(
   record: MatterRecord,
-  primaryEncounter: MatterRecord["encounters"][number] | undefined,
+  encounters: readonly Encounter[],
+  recordIsPublic: boolean,
+  disclosureCollector: DisclosureCollector,
+  disclosureIds: AuditumSha256Ref[],
   sanitizer: SanitizationTracker,
 ): AuditumEncounterLayer["environment"] | undefined {
-  const positionText =
-    primaryEncounter?.position.state === "known" &&
-    typeof primaryEncounter.position.value === "string"
-      ? clampText(sanitizer.sanitizeString(primaryEncounter.position.value), 2048)
+  let publicPositionNote: string | undefined;
+
+  for (const encounter of encounters) {
+    if (encounter.position.state !== "known") continue;
+    const sanitizedPos = sanitizer.sanitizeValue(encounter.position.value);
+    const hasCoords = containsPreciseCoordinates(sanitizedPos);
+    if (!recordIsPublic || hasCoords) {
+      disclosureIds.push(
+        disclosureCollector.add(
+          hasCoords ? "location" : "private_note",
+          {
+            record_id: record.id,
+            encounter_id: encounter.id,
+            position: sanitizedPos,
+          },
+          `masa:encounter:position:${encounter.id}`,
+        ),
+      );
+    } else if (publicPositionNote === undefined && typeof sanitizedPos === "string") {
+      publicPositionNote = clampText(sanitizedPos, 2048) || undefined;
+    }
+  }
+
+  const setting =
+    record.registers.length > 0
+      ? clampText(record.registers.map((r) => sanitizer.sanitizePortableText(r)).join(", "), 256)
       : undefined;
-  const setting = record.registers.length > 0 ? clampText(record.registers.join(", "), 256) : undefined;
-  if (positionText === undefined && setting === undefined) {
+  if (publicPositionNote === undefined && setting === undefined) {
     return undefined;
   }
   return {
     ...(setting === undefined ? {} : { setting }),
-    ...(positionText === undefined || positionText.length === 0 ? {} : { notes: positionText }),
+    ...(publicPositionNote === undefined ? {} : { notes: publicPositionNote }),
   };
 }
 
@@ -1886,7 +2441,7 @@ function buildApertureApparatus(
       break;
     }
   }
-  const notes = clampText(sanitizer.sanitizeString(aperture.description), 2048);
+  const notes = clampText(sanitizer.sanitizePortableText(aperture.description), 2048);
   if (apertureHz === undefined && notes.length === 0) return undefined;
   return {
     ...(apertureHz === undefined ? {} : { aperture_hz: apertureHz }),
@@ -1894,9 +2449,10 @@ function buildApertureApparatus(
   };
 }
 
+/** Emit legacy_digests ONLY for cryptographically verified SHA-256 digests. */
 function buildLegacyDigests(record: MatterRecord): AuditumLegacyDigest[] {
-  const integrity = extractVerifiedSha256(record.integrity);
-  if (integrity === undefined) return [];
+  const integrity = extractSha256Integrity(record.integrity);
+  if (integrity === undefined || !integrity.verified) return [];
   return [
     {
       alg: "sha-256",
@@ -1906,9 +2462,9 @@ function buildLegacyDigests(record: MatterRecord): AuditumLegacyDigest[] {
   ];
 }
 
-function extractVerifiedSha256(
+function extractSha256Integrity(
   qualified: Representation["integrity"] | MatterRecord["integrity"],
-): { sha256: string; byteLength?: number; verified: boolean } | undefined {
+): { sha256: string; byteLength?: number; verified: boolean; status: string } | undefined {
   if (qualified.state !== "known" || !isJsonObject(qualified.value)) {
     return undefined;
   }
@@ -1928,46 +2484,50 @@ function extractVerifiedSha256(
     rawByteLength >= 0
       ? rawByteLength
       : undefined;
-  const status = readString(qualified.value, "status");
+  const status = readString(qualified.value, "status") ?? "declared";
   return {
     sha256: digest,
     ...(byteLength === undefined ? {} : { byteLength }),
     verified: status === "verified",
+    status,
   };
 }
 
 function mapQualifiedValue(
-  qualified: Observation["value"],
+  qualified: Exclude<Observation["value"], { state: "known" }>,
   sanitizer: SanitizationTracker,
-): { value?: JsonValue; valueStatus: AuditumValueStatus; absenceReason?: string } {
+): { valueStatus: Exclude<AuditumValueStatus, "known">; absenceReason: string } {
   switch (qualified.state) {
-    case "known":
-      return {
-        value: sanitizer.sanitizeValue(qualified.value),
-        valueStatus: "known",
-      };
     case "unknown":
       return {
         valueStatus: "unknown",
-        absenceReason: clampText(sanitizer.sanitizeString(qualified.reason), 1024) || "Unknown value.",
+        absenceReason:
+          clampText(sanitizer.sanitizePortableText(qualified.reason), 1024) || "Unknown value.",
       };
     case "withheld":
       return {
         valueStatus: "withheld",
-        absenceReason: clampText(sanitizer.sanitizeString(qualified.reason), 1024) || "Withheld by policy.",
+        absenceReason:
+          clampText(sanitizer.sanitizePortableText(qualified.reason), 1024) ||
+          "Withheld by policy.",
       };
     case "unavailable":
       return {
         valueStatus: "unavailable",
-        absenceReason: clampText(sanitizer.sanitizeString(qualified.reason), 1024) || "Unavailable.",
+        absenceReason:
+          clampText(sanitizer.sanitizePortableText(qualified.reason), 1024) || "Unavailable.",
       };
     case "deleted":
       return {
         valueStatus: "unavailable",
-        absenceReason: clampText(sanitizer.sanitizeString(qualified.reason), 1024) || "Deleted.",
+        absenceReason:
+          clampText(sanitizer.sanitizePortableText(qualified.reason), 1024) || "Deleted.",
       };
     case "not_applicable":
-      return { valueStatus: "not_applicable" };
+      return {
+        valueStatus: "not_applicable",
+        absenceReason: "Value is not applicable to this MASA observation.",
+      };
   }
 }
 
@@ -1978,7 +2538,6 @@ function mapObservationEpistemicBasis(
     case "measured":
       return "measured";
     case "reported":
-      return "observed";
     case "derived":
     case "inferred":
       return "inferred";
@@ -1990,6 +2549,28 @@ function mapObservationEpistemicBasis(
     case undefined:
       return "undetermined";
   }
+}
+
+function enforceClaimPermissionsBasis(
+  basis: AuditumClaimBasis,
+  perms: AuditumClaimPermissions,
+): AuditumClaimBasis {
+  if (basis === "observed" && perms.heard_allowed === false) {
+    return perms.inferred_allowed === false ? "undetermined" : "inferred";
+  }
+  if (basis === "measured" && perms.measured_allowed === false) {
+    return perms.inferred_allowed === false ? "undetermined" : "inferred";
+  }
+  if (basis === "inferred" && perms.inferred_allowed === false) {
+    return "undetermined";
+  }
+  if (basis === "interpreted" && perms.interpreted_allowed === false) {
+    return "undetermined";
+  }
+  if (basis === "speculative" && perms.speculative_allowed === false) {
+    return "undetermined";
+  }
+  return basis;
 }
 
 function mapRegionBasis(basis: Region["basis"]): AuditumClaimBasis {
@@ -2027,12 +2608,16 @@ function mapReversibility(
 function toAuditumActor(
   actor: Actor | undefined,
   fallbackId: string,
+  recordIsPublic: boolean,
   sanitizer: SanitizationTracker,
 ): AuditumActor {
   const id = clampText(actor?.id ?? fallbackId, 512) || "urn:masa:actor:unknown";
   const label =
-    actor?.name?.state === "known" && typeof actor.name.value === "string"
-      ? clampText(sanitizer.sanitizeString(actor.name.value), 256)
+    recordIsPublic &&
+    actor?.disclosure === "public" &&
+    actor.name?.state === "known" &&
+    typeof actor.name.value === "string"
+      ? clampText(sanitizer.sanitizePortableText(actor.name.value), 256)
       : undefined;
   let type: AuditumActorType = "model";
   switch (actor?.actorKind) {
@@ -2060,18 +2645,6 @@ function toAuditumActor(
   };
 }
 
-function toAnalyticalAuditumActor(
-  actor: Actor | undefined,
-  fallbackId: string,
-  sanitizer: SanitizationTracker,
-): AuditumActor {
-  const mapped = toAuditumActor(actor, fallbackId, sanitizer);
-  if (actor?.actorKind === "instrument") {
-    return mapped;
-  }
-  return mapped;
-}
-
 function toWindowMsRange(
   window: { kind: string; unit: string; start: number; end: number },
 ): [number, number] | undefined {
@@ -2097,10 +2670,19 @@ function convertTemporalBoundsToMs(
     return undefined;
   }
   const normalizedUnit = unit.trim().toLowerCase();
-  if (normalizedUnit === "ms" || normalizedUnit === "millisecond" || normalizedUnit === "milliseconds") {
+  if (
+    normalizedUnit === "ms" ||
+    normalizedUnit === "millisecond" ||
+    normalizedUnit === "milliseconds"
+  ) {
     return [start, end];
   }
-  if (normalizedUnit === "s" || normalizedUnit === "sec" || normalizedUnit === "second" || normalizedUnit === "seconds") {
+  if (
+    normalizedUnit === "s" ||
+    normalizedUnit === "sec" ||
+    normalizedUnit === "second" ||
+    normalizedUnit === "seconds"
+  ) {
     return [start * 1000, end * 1000];
   }
   return undefined;
@@ -2143,6 +2725,55 @@ function createLayerEntry<T extends AuditumLayer>(layer: T): AuditumLayerEntry<T
   return { id, layer, canonicalJson };
 }
 
+class DisclosureCollector {
+  private readonly byId = new Map<AuditumSha256Ref, AuditumDisclosureEntry>();
+
+  constructor(
+    private readonly audience: string,
+    private readonly attributedTo: string,
+    private readonly createdAt: string,
+  ) {}
+
+  add(
+    category: AuditumDisclosureCategory,
+    payload: Record<string, JsonValue>,
+    subject: string,
+  ): AuditumSha256Ref {
+    const disclosure: AuditumDisclosure = {
+      schema: AUDITUM_DISCLOSURE_SCHEMA,
+      audience: this.audience,
+      category,
+      payload,
+      created_at: this.createdAt,
+      redaction_hint: {
+        absence_kind: "unavailable",
+        subject: clampText(subject, 256),
+        attributed_to: this.attributedTo,
+      },
+    };
+    const canonicalJson = canonicalizeAuditumJson(disclosure);
+    const id: AuditumSha256Ref = `sha256:${sha256HexUtf8(canonicalJson)}`;
+    if (!this.byId.has(id)) {
+      this.byId.set(id, { id, disclosure, canonicalJson });
+    }
+    return id;
+  }
+
+  entries(): AuditumDisclosureEntry[] {
+    return [...this.byId.values()].sort((left, right) => compareUtf16(left.id, right.id));
+  }
+}
+
+function resolveDisclosureAudience(audience: string | undefined): string {
+  const candidate = (audience ?? "masa_private").trim();
+  if (candidate.length === 0 || candidate.length > 256 || !AUDIENCE_PATTERN.test(candidate)) {
+    throw new RangeError(
+      "MASA_AUDITUM_INVALID_AUDIENCE: disclosureAudience must be a non-wildcard trimmed string.",
+    );
+  }
+  return candidate;
+}
+
 function hasAlternativeClaims(claims: readonly Claim[]): boolean {
   return claims.some((claim) => (claim.alternativeClaimRefs?.length ?? 0) > 0);
 }
@@ -2160,18 +2791,74 @@ function isAuditumExport(
 
 function isPortableLogicalId(value: string): boolean {
   const trimmed = value.trim();
-  return (
-    trimmed.length > 0 &&
-    trimmed.length <= 512 &&
-    !isUnsafeLocatorString(trimmed)
-  );
+  return trimmed.length > 0 && trimmed.length <= 512 && !isUnsafeLocatorString(trimmed);
+}
+
+function containsPreciseCoordinates(value: unknown): boolean {
+  if (typeof value === "string") {
+    return DECIMAL_COORDINATE_PAIR_PATTERN.test(value) || NAMED_COORDINATE_PATTERN.test(value);
+  }
+  if (Array.isArray(value)) {
+    return value.some(containsPreciseCoordinates);
+  }
+  if (isJsonObject(value)) {
+    for (const [key, child] of Object.entries(value)) {
+      if (COORDINATE_KEY_PATTERN.test(key)) return true;
+      if (containsPreciseCoordinates(child)) return true;
+    }
+  }
+  return false;
+}
+
+function scrubCoordinatesFromText(text: string): string {
+  return text
+    .replace(
+      new RegExp(DECIMAL_COORDINATE_PAIR_PATTERN.source, "giu"),
+      " [redacted-coordinates]",
+    )
+    .replace(new RegExp(NAMED_COORDINATE_PATTERN.source, "giu"), "[redacted-coordinates]")
+    .trim();
+}
+
+function isSafePublicUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!SAFE_HTTPS_RESOLVER_PATTERN.test(trimmed)) return false;
+  if (trimmed.includes("\\") || trimmed.slice(8).includes("://")) return false;
+  try {
+    const decoded = decodeURIComponent(trimmed);
+    if (/(?:^|[^a-z0-9_])file:/iu.test(decoded) || decoded.includes("\\") || decoded.slice(8).includes("://")) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return false;
+    if (parsed.username !== "" || parsed.password !== "") return false;
+    if (parsed.hostname === "" || isNonPublicHostname(parsed.hostname)) return false;
+    for (const key of parsed.searchParams.keys()) {
+      if (isSensitiveParamKey(key)) return false;
+    }
+    if (parsed.hash.length > 1) {
+      for (const key of new URLSearchParams(parsed.hash.slice(1)).keys()) {
+        if (isSensitiveParamKey(key)) return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function isUnsafeLocatorString(value: string): boolean {
   const trimmed = value.trim();
   if (trimmed.length === 0) return false;
-  if (isUnsafeFilesystemLocator(trimmed) || INLINE_PATH_PATTERN.test(trimmed)) {
+  if (isUnsafeFilesystemLocator(trimmed) || new RegExp(INLINE_PATH_PATTERN.source, "u").test(trimmed)) {
     return true;
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed)) {
+    return !isSafePublicUrl(trimmed);
   }
   try {
     const parsed = new URL(trimmed);
@@ -2179,7 +2866,7 @@ function isUnsafeLocatorString(value: string): boolean {
     if (parsed.username !== "" || parsed.password !== "") return true;
     if (parsed.hostname !== "" && isNonPublicHostname(parsed.hostname)) return true;
     for (const key of parsed.searchParams.keys()) {
-      if (isCredentialParameterKey(key)) return true;
+      if (isSensitiveParamKey(key)) return true;
     }
     return false;
   } catch {
@@ -2190,12 +2877,59 @@ function isUnsafeLocatorString(value: string): boolean {
 class SanitizationTracker {
   redactions = 0;
 
-  sanitizeString(value: string): string {
-    if (isUnsafeLocatorString(value)) {
+  sanitizePortableText(value: string): string {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return "";
+
+    if (isUnsafeFilesystemLocator(trimmed)) {
       this.redactions += 1;
       return "[redacted-local-path]";
     }
-    return value;
+
+    let result = trimmed;
+
+    // 1. Inspect and scrub every embedded URI (including credential-bearing URLs,
+    //    non-https schemes, private hosts, and file:// URIs).
+    result = result.replace(INLINE_URI_PATTERN, (match) => {
+      const stripped = match.replace(/[.,;!?)]+$/u, "");
+      const suffix = match.slice(stripped.length);
+      if (isSafePublicUrl(stripped)) {
+        return match;
+      }
+      this.redactions += 1;
+      return `[redacted-uri]${suffix}`;
+    });
+
+    // 2. Scrub inline local filesystem paths.
+    result = result.replace(INLINE_PATH_PATTERN, (match) => {
+      this.redactions += 1;
+      const lead = /^\s/u.test(match) ? match[0] : "";
+      return `${lead}[redacted-local-path]`;
+    });
+
+    // 3. Scrub inline credentials, bearer tokens, and well-known API key prefixes.
+    result = result.replace(BEARER_TOKEN_PATTERN, () => {
+      this.redactions += 1;
+      return "[redacted-credential]";
+    });
+    result = result.replace(INLINE_CREDENTIAL_PATTERN, () => {
+      this.redactions += 1;
+      return "[redacted-credential]";
+    });
+    result = result.replace(KNOWN_SECRET_PREFIX_PATTERN, () => {
+      this.redactions += 1;
+      return "[redacted-credential]";
+    });
+
+    // 4. Remove stray backslashes and space-separated slashes that Auditum's
+    //    offline export safety check treats as local path fragments.
+    if (result.includes("\\")) {
+      this.redactions += 1;
+      result = result.replace(/\\+/gu, "-");
+    }
+    result = result.replace(/\s+\/\s+/gu, " or ");
+
+    return result;
   }
 
   sanitizeValue(value: unknown): JsonValue {
@@ -2207,15 +2941,20 @@ class SanitizationTracker {
       return Object.is(value, -0) ? 0 : value;
     }
     if (typeof value === "string") {
-      return this.sanitizeString(value);
+      return this.sanitizePortableText(value);
     }
     if (Array.isArray(value)) {
-      return value.map((item) => this.sanitizeValue(item));
+      const items: JsonValue[] = [];
+      for (let i = 0; i < value.length; i += 1) {
+        const item = value[i];
+        items.push(item === undefined ? null : this.sanitizeValue(item));
+      }
+      return items;
     }
     if (isJsonObject(value)) {
       return this.sanitizeObject(value);
     }
-    return String(value);
+    return this.sanitizePortableText(String(value));
   }
 
   sanitizeObject(record: Record<string, unknown>): Record<string, JsonValue> {
@@ -2223,7 +2962,7 @@ class SanitizationTracker {
     for (const key of Object.keys(record).sort(compareUtf16)) {
       const child = record[key];
       if (child === undefined) continue;
-      if (isSecretConfigurationKey(key) || isCredentialParameterKey(key)) {
+      if (isSensitiveParamKey(key)) {
         this.redactions += 1;
         continue;
       }
@@ -2317,11 +3056,17 @@ function serializeJcs(value: unknown, ancestors: Set<object>, depth: number): st
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
-      const items = value.map((item) => serializeJcs(item, ancestors, depth + 1));
+      const items: string[] = [];
+      for (let i = 0; i < value.length; i += 1) {
+        const elem = value[i];
+        items.push(elem === undefined ? "null" : serializeJcs(elem, ancestors, depth + 1));
+      }
       return `[${items.join(",")}]`;
     }
     const obj = value as Record<string, unknown>;
-    const keys = Object.keys(obj).filter((key) => obj[key] !== undefined).sort(compareUtf16);
+    const keys = Object.keys(obj)
+      .filter((key) => obj[key] !== undefined)
+      .sort(compareUtf16);
     const members: string[] = [];
     for (const key of keys) {
       assertNoLoneSurrogates(key);
