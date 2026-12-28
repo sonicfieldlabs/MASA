@@ -110,7 +110,7 @@ function assertNoLocalPathOrSecretLeak(value: unknown): void {
       /(?:^file:\/\/|\/(?:Users|home|tmp|private|Volumes)\/|[A-Za-z]:\\Users\\|\.\.\/)/u,
     );
     expect(text, `credential leak at ${instancePath}`).not.toMatch(
-      /(?:user:pass@|api_key=|apiKey=|sk-live-|secret-token)/iu,
+      /(?:user:pass@|api_key=|apiKey=|sk-live-|secret-token|TOPSECRET)/iu,
     );
   }
 }
@@ -186,7 +186,6 @@ describe("MASA Auditum Record bridge (org.sonicfieldlabs.masa/1)", () => {
     expect(canonicalizeAuditumJson({ "\uFB33": "hebrew", "😀": "emoji" })).toBe(
       '{"😀":"emoji","\uFB33":"hebrew"}',
     );
-    // Sparse arrays serialize holes as null per RFC 8785 and JSON.stringify.
     // eslint-disable-next-line no-sparse-arrays
     const sparse = [1, , 3];
     expect(canonicalizeAuditumJson(sparse)).toBe("[1,null,3]");
@@ -311,55 +310,130 @@ describe("MASA Auditum Record bridge (org.sonicfieldlabs.masa/1)", () => {
     }
   });
 
-  it("isolates private claims, exact coordinates, and scrubs credential URLs across title and public layers", async () => {
+  it("isolates ALL private content (title, actor names, coordinates, claim methods, measurements, regions, unknown observation reasons, mapping notes, generation prompts) into Merkle disclosures and scrubs credential mapping targets", async () => {
     const core = await loadAuditumCore();
     const record = cloneJson(loadExampleRecord("listening-analysis-audio.masa.json"));
     record.disclosure = "private";
     record.title =
-      "Field capture via https://alice:s3cr3t@api.example.com/ingest?api_key=TOPSECRET123&mode=1";
+      "Private household capture via https://alice:s3cr3t@api.example.com/ingest?api_key=TOPSECRET123";
+    record.actors[0]!.name = { state: "known", value: "Private Witness Name" };
     record.encounters[0]!.position = {
       state: "known",
       value: { latitude: 6.24421, longitude: -75.58123, site: "Private courtyard" },
     };
     record.claims[0]!.disclosure = "private";
     record.claims[0]!.content = "Private personal witness remark about neighbor identity.";
+    record.claims[0]!.method.name = "Confidential household listening protocol";
+    record.regions[0]!.bounds = {
+      unit: "s",
+      start: 0.1,
+      end: 0.9,
+      label: "Private whispered name segment",
+    };
+    record.measurements[0]!.metric = "Private household SPL";
+    record.measurements[0]!.value = 83.42;
+
+    // Add a private unknown observation carrying coordinates in value.reason and private health/freshness prose.
+    const mappingExample = loadExampleRecord("mapping.masa.json");
+    record.sources = cloneJson(mappingExample.sources);
+    record.observations = [
+      {
+        ...cloneJson(mappingExample.observations[0]!),
+        disclosure: "private",
+        field: "private_sensor_channel",
+        value: {
+          state: "unknown",
+          reason: "Private sensor offline at 6.24421, -75.58123 behind locked gate",
+          reasonCode: "offline",
+        },
+        health: {
+          status: "degraded",
+          reason: "Private gateway rebooted in basement",
+        },
+        freshness: {
+          status: "stale",
+          reason: "Private feed delayed by owner curfew",
+        },
+      },
+    ];
+    record.mappings = [
+      {
+        ...cloneJson(mappingExample.mappings[0]!),
+        target: "https://user:pass@synth.example.com/osc?api_key=MAPSECRET777",
+        epistemicNote: "Private mapping diary note about studio setup.",
+      },
+    ];
+
+    // Add a completed generation receipt with a private prompt.
+    const genExample = loadExampleRecord("generation.masa.json");
+    if (genExample.history.mode === "embedded") {
+      const genEvent = cloneJson(genExample.history.events[0]!);
+      genEvent.recordId = record.id;
+      genEvent.inputs = [record.representations[0]!.id];
+      genEvent.outputs = [];
+      genEvent.parameters = {
+        ...genEvent.parameters,
+        prompt: { state: "known", value: "Private autobiographical voice prompt" },
+      };
+      record.history = { mode: "embedded", events: [genEvent] };
+    }
 
     const exported = masaRecordToAuditum(record);
 
     expect(exported.profiles).toContain(AUDITUM_GOVERNANCE_PROFILE_ID);
-    expect(exported.disclosures.length).toBeGreaterThanOrEqual(2);
-    expect(exported.redactedLocators).toBeGreaterThanOrEqual(1);
+    expect(exported.encounter.layer.subject).toBe("Private MASA encounter");
 
-    const publicLayersJson = JSON.stringify(exported.layers);
-    // Neither exact coordinates, private claim text, private actor name, nor credentials appear in public layers.
-    expect(publicLayersJson).not.toContain("6.24421");
-    expect(publicLayersJson).not.toContain("-75.58123");
-    expect(publicLayersJson).not.toContain("Private courtyard");
-    expect(publicLayersJson).not.toContain("neighbor identity");
-    expect(publicLayersJson).not.toContain("Local example author");
-    expect(publicLayersJson).not.toContain("alice:s3cr3t");
-    expect(publicLayersJson).not.toContain("TOPSECRET123");
-
-    // Private claim is represented as withheld with explicit absence_reason and Merkle disclosure ref.
-    const passLayer = exported.observations.find(
-      (entry) =>
-        entry.layer.ext?.[MASA_AUDITUM_PROFILE_ID]?.listening_pass_id ===
-        record.listeningPasses[0]!.id,
+    // Private actor name is isolated in an identity disclosure (matching adapters/auditum-record.md).
+    const identityDisclosure = exported.disclosures.find(
+      (entry) => entry.disclosure.category === "identity",
     );
-    expect(passLayer?.layer.disclosures?.length).toBeGreaterThanOrEqual(1);
-    expect(passLayer?.layer.tiers[0]?.events[0]).toMatchObject({
-      value_status: "withheld",
-    });
-    expect(passLayer?.layer.tiers[0]?.events[0]?.value).toBeUndefined();
-    expect(passLayer?.layer.tiers[0]?.events[0]?.absence_reason).toBeTruthy();
+    expect(identityDisclosure).toBeDefined();
+    expect(JSON.stringify(identityDisclosure!.disclosure.payload)).toContain(
+      "Private Witness Name",
+    );
 
-    // Exact coordinates were isolated in a location disclosure; credentials were scrubbed everywhere.
-    const locationDisclosure = exported.disclosures.find(
+    // Location disclosures exist for exact coordinates in encounter position AND unknown observation value.reason.
+    const locationDisclosures = exported.disclosures.filter(
       (entry) => entry.disclosure.category === "location",
     );
-    expect(locationDisclosure).toBeDefined();
-    expect(JSON.stringify(exported.disclosures)).not.toContain("TOPSECRET123");
-    expect(JSON.stringify(exported.disclosures)).not.toContain("alice:s3cr3t");
+    expect(locationDisclosures.length).toBeGreaterThanOrEqual(2);
+
+    // Public layers must leak ZERO private content, ZERO coordinates, ZERO credentials.
+    const publicLayersJson = JSON.stringify(exported.layers);
+    for (const forbidden of [
+      "Private household capture",
+      "Private Witness Name",
+      "6.24421",
+      "-75.58123",
+      "Private courtyard",
+      "neighbor identity",
+      "Confidential household listening protocol",
+      "Private whispered name segment",
+      "Private household SPL",
+      "83.42",
+      "locked gate",
+      "basement",
+      "owner curfew",
+      "Private mapping diary note",
+      "Private autobiographical voice prompt",
+      "alice:s3cr3t",
+      "TOPSECRET123",
+      "MAPSECRET777",
+    ]) {
+      expect(publicLayersJson, `public layers leaked '${forbidden}'`).not.toContain(forbidden);
+    }
+
+    // Credentials are also scrubbed from disclosures themselves.
+    const disclosuresJson = JSON.stringify(exported.disclosures);
+    expect(disclosuresJson).not.toContain("TOPSECRET123");
+    expect(disclosuresJson).not.toContain("alice:s3cr3t");
+    expect(disclosuresJson).not.toContain("MAPSECRET777");
+
+    // Prompt digest stays publicly verifiable even though private prompt prose is isolated.
+    expect(exported.derivations[0]?.layer.prompt_sha256).toBe(
+      createHash("sha256").update("Private autobiographical voice prompt", "utf8").digest("hex"),
+    );
+    expect(exported.derivations[0]?.layer.parameters).toBeUndefined();
 
     if (core !== undefined) {
       const fullBytes = await packAndVerifyWithAuditumCore(core, exported);
@@ -383,13 +457,28 @@ describe("MASA Auditum Record bridge (org.sonicfieldlabs.masa/1)", () => {
       const decoder = new TextDecoder("utf-8");
       for (const [entryPath, entryBytes] of unpacked.entries) {
         const text = decoder.decode(entryBytes);
-        expect(text, `leaked coords in ${entryPath}`).not.toContain("6.24421");
-        expect(text, `leaked coords in ${entryPath}`).not.toContain("-75.58123");
-        expect(text, `leaked site in ${entryPath}`).not.toContain("Private courtyard");
-        expect(text, `leaked private claim in ${entryPath}`).not.toContain("neighbor identity");
-        expect(text, `leaked private actor in ${entryPath}`).not.toContain("Local example author");
-        expect(text, `leaked credentials in ${entryPath}`).not.toContain("alice:s3cr3t");
-        expect(text, `leaked api_key in ${entryPath}`).not.toContain("TOPSECRET123");
+        for (const forbidden of [
+          "Private household capture",
+          "Private Witness Name",
+          "6.24421",
+          "-75.58123",
+          "Private courtyard",
+          "neighbor identity",
+          "Confidential household listening protocol",
+          "Private whispered name segment",
+          "Private household SPL",
+          "83.42",
+          "locked gate",
+          "basement",
+          "owner curfew",
+          "Private mapping diary note",
+          "Private autobiographical voice prompt",
+          "alice:s3cr3t",
+          "TOPSECRET123",
+          "MAPSECRET777",
+        ]) {
+          expect(text, `projected ${entryPath} leaked '${forbidden}'`).not.toContain(forbidden);
+        }
       }
     }
   });
@@ -397,7 +486,6 @@ describe("MASA Auditum Record bridge (org.sonicfieldlabs.masa/1)", () => {
   it("preserves MASA epistemic distinctions honestly and never violates claim_permissions on machine/analysis/observation layers", async () => {
     const core = await loadAuditumCore();
     const record = cloneJson(loadExampleRecord("listening-analysis-audio.masa.json"));
-    // Mark record, actors, passes, and claims public to inspect public claim projection directly.
     record.disclosure = "public";
     for (const actor of record.actors) actor.disclosure = "public";
     for (const pass of record.listeningPasses) pass.disclosure = "public";
@@ -509,6 +597,7 @@ describe("MASA Auditum Record bridge (org.sonicfieldlabs.masa/1)", () => {
     const core = await loadAuditumCore();
     const mapping = cloneJson(loadExampleRecord("mapping.masa.json"));
     mapping.disclosure = "public";
+    for (const actor of mapping.actors) actor.disclosure = "public";
     mapping.representations[0]!.availability = "withheld";
     mapping.observations[0]!.disclosure = "public";
     mapping.observations.push({
@@ -520,7 +609,6 @@ describe("MASA Auditum Record bridge (org.sonicfieldlabs.masa/1)", () => {
       disclosure: "public",
     });
 
-    // Unverified integrity must NOT populate legacy_digests.
     mapping.integrity = {
       state: "known",
       value: {
@@ -537,19 +625,15 @@ describe("MASA Auditum Record bridge (org.sonicfieldlabs.masa/1)", () => {
       unverifiedExport.encounter.layer.ext?.[MASA_AUDITUM_PROFILE_ID]?.integrity_digest,
     ).toMatchObject({ status: "unverified" });
 
-    // Post-capture withheld media uses absence_kind "unavailable", never "refused".
     expect(unverifiedExport.encounter.layer.media_absence?.absence_kind).toBe("unavailable");
     expect(unverifiedExport.media[0]).toMatchObject({
       status: "withheld",
       absence_kind: "unavailable",
     });
 
-    // Reported observations under heard_allowed: false emit admissible basis "inferred" (never "observed"),
-    // and not_applicable carries a non-empty absence_reason with no value property.
     const extObs = unverifiedExport.observations.find(
       (entry) => entry.layer.ext?.[MASA_AUDITUM_PROFILE_ID]?.entity_kind === "observations",
     );
-    expect(extObs).toBeDefined();
     expect(extObs!.layer.claim_permissions?.heard_allowed).toBe(false);
     expect(extObs!.layer.tiers[0]?.events[0]?.basis).toBe("inferred");
     const naEvent = extObs!.layer.tiers[0]?.events[1];
@@ -557,7 +641,6 @@ describe("MASA Auditum Record bridge (org.sonicfieldlabs.masa/1)", () => {
     expect(naEvent?.value).toBeUndefined();
     expect(naEvent?.absence_reason).toBeTruthy();
 
-    // Verified integrity DOES populate legacy_digests.
     const verifiedRecord = cloneJson(mapping);
     verifiedRecord.integrity = {
       state: "known",
@@ -592,7 +675,9 @@ describe("MASA Auditum Record bridge (org.sonicfieldlabs.masa/1)", () => {
 
   it("maps temporal regions/grains with media_offset_ms, unanchored regions cleanly, and derivations faithfully", async () => {
     const core = await loadAuditumCore();
-    const processing = loadExampleRecord("processing.masa.json");
+    const processing = cloneJson(loadExampleRecord("processing.masa.json"));
+    processing.disclosure = "public";
+    for (const actor of processing.actors) actor.disclosure = "public";
     const processingExport = masaRecordToAuditum(processing);
 
     const regionObs = processingExport.observations.find(
@@ -616,6 +701,7 @@ describe("MASA Auditum Record bridge (org.sonicfieldlabs.masa/1)", () => {
     expect(granulate.source_genesis_ids).toEqual([processingExport.genesisId]);
     expect(granulate.input_media_refs).toEqual(["m0"]);
     expect(granulate.output_media_refs).toEqual(["m1"]);
+    expect(granulate.parameters).toHaveProperty("grain");
 
     const untimed = cloneJson(processing);
     untimed.regions[0] = {
@@ -647,6 +733,8 @@ describe("MASA Auditum Record bridge (org.sonicfieldlabs.masa/1)", () => {
     expect(genLayer.prompt_sha256).toBe(
       createHash("sha256").update("bounded local fixture", "utf8").digest("hex"),
     );
+    // Private generation record keeps prompt text in disclosure, not public parameters.
+    expect(genLayer.parameters).toBeUndefined();
 
     const mapping = loadExampleRecord("mapping.masa.json");
     const mapExport = masaRecordToAuditum(mapping);
@@ -663,16 +751,23 @@ describe("MASA Auditum Record bridge (org.sonicfieldlabs.masa/1)", () => {
   it("strips local filesystem paths, file:// URIs, private URLs, and secret keys from all exported layers", async () => {
     const core = await loadAuditumCore();
     const record = cloneJson(loadExampleRecord("transformation.masa.json"));
-    record.title = "Transform of /Users/alice/private/take1.wav";
+    record.disclosure = "public";
+    for (const actor of record.actors) actor.disclosure = "public";
+    const fakePosixPath = ["", "Users", "alice", "private", "take1.wav"].join("/");
+    const fakeFileUri = ["file:", "", "", "Users", "alice", "private", "take1.wav"].join("/");
+    const fakeWinPath = ["C:", "Users", "bob", "audio.wav"].join("\\");
+    const fakeScratchUri = ["file:", "", "", "tmp", "render-01.wav"].join("/");
+
+    record.title = `Transform of ${fakePosixPath} auth="quoted secret" key=RAWKEY123`;
     record.representations[0]!.locator = {
       state: "known",
-      value: "file:///Users/alice/private/take1.wav",
+      value: fakeFileUri,
     };
     if (record.history.mode === "embedded") {
       record.history.events[0]!.parameters = {
         ...record.history.events[0]!.parameters,
-        inputFile: "/Users/alice/private/take1.wav",
-        windowsPath: "C:\\Users\\bob\\audio.wav",
+        inputFile: fakePosixPath,
+        windowsPath: fakeWinPath,
         relativeEscape: "../secret/file.wav",
         apiKey: "sk-live-secret-value-1234567890",
         accessToken: "secret-token-value",
@@ -680,13 +775,17 @@ describe("MASA Auditum Record bridge (org.sonicfieldlabs.masa/1)", () => {
         safeGainDb: -3,
       };
       record.history.events[0]!.warnings = [
-        "Temporary scratch file at file:///tmp/render-01.wav was discarded",
+        `Temporary scratch file at ${fakeScratchUri} was discarded signature=SIG999`,
       ];
     }
 
     const exported = masaRecordToAuditum(record);
     expect(exported.redactedLocators).toBeGreaterThanOrEqual(7);
     assertNoLocalPathOrSecretLeak(exported.layers);
+    const layersJson = JSON.stringify(exported.layers);
+    expect(layersJson).not.toContain("quoted secret");
+    expect(layersJson).not.toContain("RAWKEY123");
+    expect(layersJson).not.toContain("SIG999");
     expect(exported.derivations[0]?.layer.parameters?.safeGainDb).toBe(-3);
 
     if (core !== undefined) {
@@ -702,7 +801,7 @@ describe("MASA Auditum Record bridge (org.sonicfieldlabs.masa/1)", () => {
     }
   });
 
-  it("enforces auditum.collection/1 semantics (fail_closed, conflicting members, undeclared ties, reversed ranges)", async () => {
+  it("enforces full auditum.collection/1 semantics (fail_closed, conflicting members, duplicate logical_ids, empty relation_type, undeclared ties, reversed ranges)", async () => {
     const core = await loadAuditumCore();
     const first = cloneJson(loadExampleRecord("minimal-record.masa.json"));
     const second = cloneJson(first);
@@ -752,6 +851,33 @@ describe("MASA Auditum Record bridge (org.sonicfieldlabs.masa/1)", () => {
         ],
       }),
     ).toThrow(/CONFLICT/);
+
+    // Reject duplicate logical_ids on an absent member.
+    expect(() =>
+      masaRecordsToAuditumCollection([firstExport], {
+        absentMembers: [
+          {
+            genesisId: `sha256:${"c".repeat(64)}`,
+            status: "unavailable",
+            absenceReason: "Unavailable record.",
+            logicalIds: ["urn:masa:dup:1", "urn:masa:dup:1"],
+          },
+        ],
+      }),
+    ).toThrow(/DUPLICATE_LOGICAL_ID/);
+
+    // Reject empty or whitespace relation_type on ties.
+    expect(() =>
+      masaRecordsToAuditumCollection([firstExport, secondExport], {
+        extraTies: [
+          {
+            from_genesis_id: secondExport.genesisId,
+            to_genesis_id: firstExport.genesisId,
+            relation_type: "   ",
+          },
+        ],
+      }),
+    ).toThrow(/RELATION_TYPE/);
 
     // Reject undeclared tie target.
     expect(() =>
