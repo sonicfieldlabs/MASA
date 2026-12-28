@@ -8,8 +8,6 @@
  * One complete OperationReceipt suitable for an embedded history or one events.ndjson line.
  */
 export type OperationReceipt = {
-  [k: string]: unknown | undefined;
-} & {
   id: string;
   type: "masa:OperationReceipt";
   recordId: string;
@@ -76,7 +74,9 @@ export type OperationReceipt = {
   policyEvaluation: PolicyEvaluation;
   reversibility: "reversible" | "interface_reversible" | "compensatable" | "irreversible" | "undetermined";
   determinism: {
-    [k: string]: unknown | undefined;
+    state: "deterministic" | "seeded" | "nondeterministic" | "undetermined";
+    seed?: NonNullJsonValue;
+    note?: string;
   };
   warnings: string[];
   errors: string[];

@@ -5,29 +5,29 @@
   "fixtureManifestDigest": {
     "algorithm": "sha-256",
     "byteLength": 716691,
-    "digest": "db863d81206e4891f2bf61272421c7887b6dd3631747167987c1756a51c75a04",
+    "digest": "ae4c3857f00d0a59dd6769d781d8d89954951b3ad1d6583c7667308d579cd451",
     "status": "verified",
-    "verifiedAt": "2026-10-08T23:51:42.984Z"
+    "verifiedAt": "2026-12-28T22:44:17.162Z"
   },
   "id": "urn:uuid:10000000-0000-4000-8000-000000000005",
   "implementation": {
     "name": "MASA local TypeScript reference",
-    "version": "0.2.3"
+    "version": "0.2.4"
   },
   "masaVersion": "0.2.0",
   "migrationStatus": "not_tested",
   "platform": {
     "architecture": "arm64",
     "os": "darwin",
-    "runtime": "node v22.22.3"
+    "runtime": "node v26.15.0"
   },
   "profile": "publication",
-  "runAt": "2026-10-08T23:51:42.984Z",
+  "runAt": "2026-12-28T22:44:17.162Z",
   "status": "conformant",
   "subject": "@sonicfield/masa workspace",
   "suite": {
     "name": "masa-typescript-reference-conformance",
-    "version": "0.2.3"
+    "version": "0.2.4"
   },
   "tests": [
     {

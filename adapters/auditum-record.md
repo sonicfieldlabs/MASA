@@ -26,6 +26,31 @@ The Auditum Record bridge in `@sonicfield/masa` projects MASA 0.2.0 `MatterRecor
 - Portable exports scrub unsafe filesystem locators (`/`, `~`, `file://`, Windows paths, `..` traversals), non-https or non-public host URLs, credential-bearing URLs (`user:pass@`, `?api_key=...`, `?token=...`, etc.), and secret configuration keys across all text fields, parameters, and extensions. Unknown or absent MASA values stay absent; they never become zero.
 - Multi-record collections (`masaRecordsToAuditumCollection`) enforce `auditum.collection/1` semantics before return (rejecting absent members under `fail_closed`, conflicting member statuses or reasons, undeclared tie targets, and reversed tie intervals).
 
+## CLI usage (`masa export-auditum`)
+
+The local `masa` CLI exports validated MASA 0.2.0 records directly as canonical Auditum Record bundle or collection JSON ready for `@auditum/core` (`packAuditum`, `validateCollection`) or downstream Auditum packing workflows:
+
+```bash
+# Single-record bundle descriptor (default --projection full, writes JSON to stdout)
+pnpm masa -- export-auditum examples/0.2.0/valid/listening-analysis-audio.masa.json
+
+# Write a redacted bundle descriptor (strips disclosures and appends a governance projection_receipt)
+pnpm masa -- export-auditum examples/0.2.0/valid/listening-analysis-audio.masa.json --projection redacted --out listening.auditum.json
+
+# Write an absent-media, disclosure-free bundle descriptor
+pnpm masa -- export-auditum examples/0.2.0/valid/minimal-record.masa.json --projection absent --out minimal.auditum.json
+
+# Compose multiple records (or a JSON array file) into an auditum.collection/1 document
+pnpm masa -- export-auditum examples/0.2.0/valid/minimal-record.masa.json examples/0.2.0/valid/processing.masa.json --collection --out corpus.collection.json
+```
+
+Projection behavior:
+
+- `full` (default): emits all layers plus any Merkle-isolated `disclosures` produced for non-public fields.
+- `redacted`: strips all `disclosures` and appends a canonical `auditum.layer/1` `governance` (`subtype: "projection_receipt"`) layer declaring every stripped disclosure ID and absence record under `auditum.governance/1`.
+- `absent`: strips all `disclosures` (emitting a `projection_receipt` whenever disclosures were present) and keeps `media` descriptors strictly `absent` or `withheld`.
+- `--collection`: validates each input record and composes an `auditum.collection/1` document via `masaRecordsToAuditumCollection`; cannot be combined with `--projection`.
+
 ## Verification
 
-Unit tests in `packages/core/src/auditum.test.ts` validate RFC 8785 JCS vectors (including sparse arrays), verify emitted layers, disclosures, and collections across all MASA 0.2.0 fixtures against Draft 2020-12 Auditum schemas and `@auditum/core` (`packAuditum`, `verifyAuditumBytes`, `projectAuditum`, `authorizeExport`, `validateCollection`) when available, and assert disclosure isolation, epistemic admissibility, and zero credential or local-path leakage.
+Unit tests in `packages/core/src/auditum.test.ts` and `cli/src/index.test.ts` validate RFC 8785 JCS vectors (including sparse arrays), verify emitted layers, disclosures, CLI projections (`full`, `redacted`, `absent`), and collections across MASA 0.2.0 fixtures against Draft 2020-12 Auditum schemas and `@auditum/core` (`packAuditum`, `verifyAuditumBytes`, `projectAuditum`, `authorizeExport`, `validateCollection`) when available, and assert disclosure isolation, epistemic admissibility, and zero credential or local-path leakage.

@@ -2,7 +2,10 @@
 
 Adapters translate application objects into MASA records and back without changing the meaning or authority of either side. They are mappings, not claims that application terms are equivalent to Core terms.
 
-The documents in this directory are illustrative archetypes for common integration shapes. Their namespaces are placeholders: a real application chooses and governs its own namespace, documents its own adapter in its own repository, and never becomes a MASA conformance dependency.
+## Included adapter documents
+
+- **Concrete protocol bridge:** [`auditum-record.md`](auditum-record.md) documents the `org.sonicfieldlabs.masa/1` Auditum Record v1.0-draft2 projection implemented in `@sonicfield/masa` (`masaRecordToAuditum`, `masaRecordsToAuditumCollection`) and exposed via `masa export-auditum`.
+- **Illustrative application archetypes:** [`studio-application.md`](studio-application.md), [`dsp-engine.md`](dsp-engine.md), [`generative-engine.md`](generative-engine.md), [`sonification-system.md`](sonification-system.md), and [`public-web.md`](public-web.md). Their namespaces are placeholders: a real application chooses and governs its own namespace, documents its own adapter in its own repository, and never becomes a MASA conformance dependency.
 
 Every adapter must document:
 
