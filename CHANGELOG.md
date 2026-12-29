@@ -3,7 +3,7 @@
 ## 0.2.4 - 2026-12-28
 
 - Add the `org.sonicfieldlabs.masa/1` Auditum Record v1.0-draft2 bridge (`masaRecordToAuditum`, `masaRecordsToAuditumCollection`, RFC 8785 JCS canonicalization, and Merkle-isolated disclosures) in `@sonicfield/masa`.
-- Add `masa export-auditum <record...> [--out <file>] [--collection] [--projection full|redacted|absent] [--json]` to `@sonicfield/masa-cli` for piping canonical bundle and collection JSON into `@auditum/core` or `auditum pack`.
+- Add `masa export-auditum <record...> [--out <file>] [--collection] [--projection full|redacted|absent] [--json]` to `@sonicfield/masa-cli` to write canonical bundle and collection JSON consumable by `@auditum/core` and `auditum` codecs.
 - Link `adapters/auditum-record.md` from `README.md` and `adapters/README.md`, and document CLI usage and projection boundaries.
 - Bump tooling dependencies (`hono`, `vite`, `semver` overrides) and regenerate 0.2.4 reference-tooling identity, dependency-audit importer guard, and conformance evidence; the normative protocol remains 0.2.0.
 
