@@ -6,8 +6,6 @@
 
 export type NonNullJsonValue = unknown[] | boolean | number | {} | string;
 export type ListeningPass = {
-  [k: string]: unknown | undefined;
-} & {
   id: string;
   type: "masa:ListeningPass";
   /**
@@ -32,8 +30,6 @@ export type ListeningPass = {
   extensions: ExtensionBag;
 };
 export type Claim = {
-  [k: string]: unknown | undefined;
-} & {
   id: string;
   type: "masa:Claim";
   kind: "heard" | "measured" | "inferred" | "interpreted" | "speculative" | "undetermined";
@@ -105,7 +101,7 @@ export type Claim = {
   disclosure: "public" | "private" | "restricted" | "withheld" | "redacted";
   extensions: ExtensionBag;
 };
-export type JsonValue = (unknown[] | boolean | number | {} | string | null) | undefined;
+export type JsonValue = unknown[] | boolean | number | {} | string | null;
 export type Context = {
   [k: string]: unknown | undefined;
 } & {
@@ -232,8 +228,6 @@ export type Context = {
   extensions: ExtensionBag;
 };
 export type OperationReceipt = {
-  [k: string]: unknown | undefined;
-} & {
   id: string;
   type: "masa:OperationReceipt";
   recordId: string;
@@ -300,7 +294,9 @@ export type OperationReceipt = {
   policyEvaluation: PolicyEvaluation;
   reversibility: "reversible" | "interface_reversible" | "compensatable" | "irreversible" | "undetermined";
   determinism: {
-    [k: string]: unknown | undefined;
+    state: "deterministic" | "seeded" | "nondeterministic" | "undetermined";
+    seed?: NonNullJsonValue;
+    note?: string;
   };
   warnings: string[];
   errors: string[];

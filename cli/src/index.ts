@@ -1,18 +1,27 @@
 #!/usr/bin/env node
+import { createHash } from "node:crypto";
 import { access, link, open, stat, unlink, writeFile } from "node:fs/promises";
 import { constants, realpathSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  AUDITUM_GOVERNANCE_PROFILE_ID,
+  AUDITUM_LAYER_SCHEMA,
+  canonicalizeAuditumJson,
   createPublicProjection,
+  MASA_AUDITUM_PROFILE_ID,
   MASA_PROTOCOL_VERSION,
   MASA_REFERENCE_IMPLEMENTATION_VERSION,
+  masaRecordsToAuditumCollection,
+  masaRecordToAuditum,
   parseJsonStrict,
   referenceCapabilitySet,
   stableStringify,
   summarizeRecord,
   traceLineage,
+  type AuditumSha256Ref,
   type LineageDirection,
+  type MasaAuditumRecordExport,
   type MatterRecord
 } from "@sonicfield/masa";
 import {
@@ -61,8 +70,14 @@ function positionals(args: readonly string[]): string[] {
   for (let index = 0; index < args.length; index += 1) {
     const value = args[index];
     if (!value) continue;
-    if (value === "--json") continue;
-    if (value === "--out" || value === "--version" || value === "--direction" || value === "--max-depth") {
+    if (value === "--json" || value === "--collection") continue;
+    if (
+      value === "--out" ||
+      value === "--version" ||
+      value === "--direction" ||
+      value === "--max-depth" ||
+      value === "--projection"
+    ) {
       index += 1;
       continue;
     }
@@ -173,6 +188,91 @@ async function writeNewJson(path: string, value: unknown): Promise<void> {
   await unlink(temporary);
 }
 
+type AuditumExportProjection = "full" | "redacted" | "absent";
+
+function latestLayerCreatedAt(exported: MasaAuditumRecordExport): string {
+  let latest = exported.encounter.layer.created_at;
+  let latestMs = Date.parse(latest);
+  for (const entry of exported.layers) {
+    const candidateMs = Date.parse(entry.layer.created_at);
+    if (Number.isFinite(candidateMs) && (!Number.isFinite(latestMs) || candidateMs > latestMs)) {
+      latest = entry.layer.created_at;
+      latestMs = candidateMs;
+    }
+  }
+  return latest;
+}
+
+function buildAuditumBundleDocument(
+  exported: MasaAuditumRecordExport,
+  projection: AuditumExportProjection
+) {
+  const baseLayers: readonly unknown[] = exported.layers.map((entry) => entry.layer);
+  if (projection === "full") {
+    return {
+      profiles: [...exported.profiles],
+      requiredProfiles: [] as string[],
+      logicalIds: [...exported.logicalIds],
+      projection: "full" as const,
+      genesisId: exported.genesisId,
+      headIds: [...exported.headIds],
+      media: [...exported.media],
+      layers: [...baseLayers],
+      disclosures: exported.disclosures.map((entry) => entry.disclosure)
+    };
+  }
+
+  const strippedDisclosureIds = exported.disclosures.map((entry) => entry.id).sort();
+  const needsProjectionReceipt = projection === "redacted" || strippedDisclosureIds.length > 0;
+  if (!needsProjectionReceipt) {
+    return {
+      profiles: [...exported.profiles],
+      requiredProfiles: [] as string[],
+      logicalIds: [...exported.logicalIds],
+      projection,
+      genesisId: exported.genesisId,
+      headIds: [...exported.headIds],
+      media: [...exported.media],
+      layers: [...baseLayers],
+      disclosures: [] as const
+    };
+  }
+
+  const receiptLayer = {
+    schema: AUDITUM_LAYER_SCHEMA,
+    kind: "governance" as const,
+    subtype: "projection_receipt" as const,
+    authority: MASA_AUDITUM_PROFILE_ID,
+    parent_ids: [...exported.headIds].sort(),
+    created_at: latestLayerCreatedAt(exported),
+    target_projection: projection,
+    stripped_disclosure_ids: strippedDisclosureIds,
+    stripped_media_sha256: [] as string[],
+    absences: strippedDisclosureIds.map((id) => ({
+      absence_kind: "unavailable" as const,
+      subject: `disclosure:${id}`,
+      attributed_to: MASA_AUDITUM_PROFILE_ID
+    })),
+    note: `Projected from MASA record export (${projection} projection; disclosures stripped).`
+  };
+  const receiptId = `sha256:${createHash("sha256")
+    .update(canonicalizeAuditumJson(receiptLayer), "utf8")
+    .digest("hex")}` as AuditumSha256Ref;
+  const profiles = [...new Set([...exported.profiles, AUDITUM_GOVERNANCE_PROFILE_ID])].sort();
+
+  return {
+    profiles,
+    requiredProfiles: [] as string[],
+    logicalIds: [...exported.logicalIds],
+    projection,
+    genesisId: exported.genesisId,
+    headIds: [receiptId],
+    media: [...exported.media],
+    layers: [...baseLayers, receiptLayer],
+    disclosures: [] as const
+  };
+}
+
 function usage(): string {
   return [
     `MASA local CLI ${MASA_REFERENCE_IMPLEMENTATION_VERSION} (protocol ${MASA_PROTOCOL_VERSION})`,
@@ -184,6 +284,7 @@ function usage(): string {
     "masa unpack <bundle.masa.zip> --out <directory> [--json]",
     "masa project-public <record> --out <public-record.masa.json> [--json]",
     "masa audit-public <record> [--json]",
+    "masa export-auditum <record...> [--out <file>] [--collection] [--projection full|redacted|absent] [--json]",
     "masa process template <granulate|extract|reduce|fragment|timestretch|pitchshift> [--out <file>]",
     "masa process check <request.json> [--json]",
     "masa lineage <record> <entity-id> [--direction ancestors|descendants|both] [--max-depth 1..64] [--json]",
@@ -310,6 +411,94 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
       const audit = auditPublicRecord(await loadRecord(resolve(positional[0]!)));
       emit(io, { valid: audit.valid, diagnostics: audit.diagnostics }, json);
       return audit.valid ? 0 : 1;
+    }
+
+    if (command === "export-auditum") {
+      const asCollection = hasFlag(args, "collection");
+      const projectionOption = option(args, "projection");
+      const destination = option(args, "out");
+
+      if (asCollection) {
+        if (projectionOption !== undefined) {
+          throw new UsageError("--projection cannot be combined with --collection.");
+        }
+        if (positional.length === 0) {
+          throw new UsageError("export-auditum --collection requires at least one record path.");
+        }
+        const records: MatterRecord[] = [];
+        for (const itemPath of positional) {
+          const document = await loadJsonDocument(resolve(itemPath));
+          if (Array.isArray(document)) {
+            for (const entry of document) {
+              records.push(entry as MatterRecord);
+            }
+          } else {
+            records.push(document as MatterRecord);
+          }
+        }
+        if (records.length === 0) {
+          throw new UsageError("export-auditum --collection requires at least one MASA record.");
+        }
+        for (const record of records) {
+          const validation = validateMatterRecord(record);
+          if (!validation.valid) {
+            emit(io, { valid: false, diagnostics: validation.diagnostics }, json);
+            return 1;
+          }
+        }
+        const collection = masaRecordsToAuditumCollection(records);
+        if (destination) {
+          await writeNewJson(destination, collection);
+          emit(
+            io,
+            {
+              valid: true,
+              output: resolve(destination),
+              collectionId: collection.collection_id,
+              memberCount: collection.members.length
+            },
+            json
+          );
+          return 0;
+        }
+        emit(io, collection, true);
+        return 0;
+      }
+
+      if (positional.length !== 1) {
+        throw new UsageError("export-auditum requires one record path (or use --collection for multiple records).");
+      }
+      const projectionValue = projectionOption ?? "full";
+      if (!["full", "redacted", "absent"].includes(projectionValue)) {
+        throw new UsageError("--projection must be full, redacted, or absent.");
+      }
+      const record = await loadRecord(resolve(positional[0]!));
+      const validation = validateMatterRecord(record);
+      if (!validation.valid) {
+        emit(io, { valid: false, diagnostics: validation.diagnostics }, json);
+        return 1;
+      }
+      const exported = masaRecordToAuditum(record);
+      const bundle = buildAuditumBundleDocument(exported, projectionValue as AuditumExportProjection);
+      if (destination) {
+        await writeNewJson(destination, bundle);
+        emit(
+          io,
+          {
+            valid: true,
+            output: resolve(destination),
+            genesisId: bundle.genesisId,
+            headIds: bundle.headIds,
+            projection: bundle.projection,
+            layerCount: bundle.layers.length,
+            disclosureCount: bundle.disclosures.length
+          },
+          json
+        );
+        return 0;
+      }
+      emit(io, bundle, true);
+      return 0;
     }
 
     if (command === "lineage") {

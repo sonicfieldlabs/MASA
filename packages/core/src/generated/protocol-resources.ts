@@ -25,11 +25,11 @@ export const referenceCapabilitySet = {
   "masaVersion": "0.2.0",
   "id": "https://masa.sonicfield.org/capabilities/0.2.0/reference",
   "implementation": {
-    "id": "https://masa.sonicfield.org/implementations/typescript-reference/0.2.3",
+    "id": "https://masa.sonicfield.org/implementations/typescript-reference/0.2.4",
     "name": "MASA local TypeScript reference",
-    "version": "0.2.3"
+    "version": "0.2.4"
   },
-  "generatedAt": "2026-10-08T23:47:44.000Z",
+  "generatedAt": "2026-12-28T22:45:00.000Z",
   "capabilities": [
     {
       "id": "https://masa.sonicfield.org/capabilities/0.2.0/matter.validate",

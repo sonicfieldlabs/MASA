@@ -28,7 +28,7 @@ export type SchemaReferenceState =
   | {
       state: "not_applicable";
     };
-export type JsonValue = (unknown[] | boolean | number | {} | string | null) | undefined;
+export type JsonValue = unknown[] | boolean | number | {} | string | null;
 
 export interface Capability {
   id: string;
